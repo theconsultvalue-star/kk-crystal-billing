@@ -251,8 +251,8 @@ PAGES.company = async () => {
     { key: 'ptRegNo', label: 'PT registration no.' },
     { key: 'lwfRegNo', label: 'LWF registration no.' },
     { key: 'payDaysBasis', label: 'Salary proration basis', type: 'select', options: [{ value: 'calendar', label: 'Calendar days in month' }, { value: 'fixed30', label: 'Fixed 30 days' }, { value: 'fixed26', label: 'Fixed 26 days' }] },
-    { key: 'pfRestrictToCeiling', label: 'Restrict PF to ₹15,000 wage ceiling', type: 'checkbox', help: 'Can be overridden per employee (PF on actual wages).' },
-    { key: 'pfEmployerOnCeiling', label: 'Employer share on ceiling only', type: 'checkbox', help: 'When an employee contributes on actual wages, cap the employer 12% at ₹15,000.' },
+    { key: 'pfRestrictToCeiling', label: 'Restrict PF to the wage ceiling', type: 'checkbox', help: '₹15,000 till Sep 2026, ₹25,000 from Oct 2026 — see Setup → Statutory Limits. Can be overridden per employee.' },
+    { key: 'pfEmployerOnCeiling', label: 'Employer share on ceiling only', type: 'checkbox', help: 'When an employee contributes on actual wages, cap the employer 12% at the ceiling.' },
     { key: 'pfIncludeAllowances', label: 'Include allowances (except HRA) in PF wages', type: 'checkbox', help: 'Per SC ruling (2019) for universally paid allowances.' },
     { key: 'labourCodeWageRule', label: 'Apply Labour Code 50% wage rule', type: 'checkbox', help: 'If Basic+DA is under 50% of pay, the shortfall is added to PF wages. Check with your consultant.' },
     { key: 'ptState', label: 'Professional Tax state', type: 'select', options: ptOpts },
@@ -281,9 +281,27 @@ PAGES.company = async () => {
   h('button', { class: 'btn-sm', style: 'margin-top:8px', onclick: () => { leaveTypes.push({ code: '', name: '', quota: 0, paid: true }); drawLt(); } }, '+ Leave type'));
   drawLt();
 
+  // Salary formulas (company default; can be changed per employee in salary setup).
+  const tpl = { ...state.meta.defaultSalaryTemplate, ...(c.salaryTemplate || {}) };
+  const tplForm = form([
+    ...state.meta.fixedComponents.map((x) => ({ key: x.key, label: x.label })),
+    { key: 'ctcIncludesGratuity', label: 'CTC includes gratuity (4.81% of Basic+DA)', type: 'checkbox', help: 'Used when a salary is entered as annual CTC. Employer PF and ESI are always included.' }
+  ], { ...tpl, ctcIncludesGratuity: !!c.ctcIncludesGratuity });
+  const sampleIn = h('input', { type: 'number', value: 40000, style: 'width:140px' });
+  const sampleOut = h('div');
+  const readTpl = () => { const v = tplForm.read(); const t = {}; for (const x of state.meta.fixedComponents) t[x.key] = v[x.key]; return { t, g: v.ctcIncludesGratuity }; };
+  const drawSample = () => { const { t, g } = readTpl(); sampleOut.replaceChildren(salaryBreakup(window.SalaryCalc.compute({ total: sampleIn.value, formulas: t, opts: { pfCeiling: 25000, ctcIncludesGratuity: g } }))); };
+  tplForm.node.addEventListener('input', drawSample); sampleIn.addEventListener('input', drawSample); setTimeout(drawSample);
+  const docSettings = form([
+    { key: 'email', label: 'HR email (replies go here)', type: 'email' },
+    { key: 'phone', label: 'HR phone' },
+    { key: 'docCc', label: 'Always CC these emails on documents', wide: true, placeholder: 'hr@company.com, manager@company.com' }
+  ], c);
+
   const save = async () => {
     try {
-      const body = { ...general.read(), ...statutory.read(), leaveTypes, weeklyOffs: offs.map((l) => l.querySelector('input')).filter((i) => i.checked).map((i) => Number(i.dataset.dow)) };
+      const { t, g } = readTpl();
+      const body = { ...general.read(), ...statutory.read(), ...docSettings.read(), salaryTemplate: t, ctcIncludesGratuity: g, leaveTypes, weeklyOffs: offs.map((l) => l.querySelector('input')).filter((i) => i.checked).map((i) => Number(i.dataset.dow)) };
       await api('PUT', `/api/companies/${c.id}`, body);
       await loadCompanies(); toast('Company settings saved.');
     } catch (e) { fail(e); }
@@ -292,6 +310,10 @@ PAGES.company = async () => {
   return h('div', {}, pageHead('Company Settings', c.name, h('button', { class: 'btn-primary', onclick: save }, 'Save settings')),
     h('div', { class: 'card' }, h('h2', {}, 'Company details'), general.node),
     h('div', { class: 'card' }, h('h2', {}, 'Statutory & payroll settings'), statutory.node),
+    h('div', { class: 'card' }, h('h2', {}, 'Salary formulas'),
+      h('p', { class: 'help' }, 'How a total salary is split into components for this company. Write GROSS * 50% for half the gross, BASIC * 40% for 40% of Basic, a plain number for a fixed amount, and BALANCE for the component that takes whatever is left. MIN(), MAX() and ROUND() also work. Each employee can have their own formulas in their salary setup.'),
+      tplForm.node, h('div', { class: 'toolbar', style: 'margin:10px 0' }, h('span', {}, 'Try it with a monthly gross of ₹'), sampleIn), sampleOut),
+    h('div', { class: 'card' }, h('h2', {}, 'Documents & email'), h('p', { class: 'help' }, 'Used when sending joining and exit documents to employees.'), docSettings.node),
     h('div', { class: 'card' }, h('h2', {}, 'Weekly offs'), h('p', { class: 'help' }, 'Weekly offs and holidays are skipped when counting leave days.'), offsNode),
     h('div', { class: 'card' }, h('h2', {}, 'Leave policy'), h('p', { class: 'help' }, 'Unpaid leave types (Paid unchecked) are deducted as Loss of Pay in payroll automatically.'), ltWrap),
     isMaster() && h('div', { class: 'card' }, h('h2', {}, 'Danger zone'),
@@ -341,11 +363,6 @@ function employeeModal(emp) {
   const c = company();
   const isNew = !emp;
   emp = emp || { pfApplicable: true, esiApplicable: true, ptApplicable: true, lwfApplicable: true, epsEligible: true, taxRegime: 'new', gender: 'M', salary: {}, leaveOpening: {} };
-  const totalEl = h('strong', {});
-  const updateTotal = () => {
-    const vals = salary.read().salary || {};
-    totalEl.textContent = inr(Object.values(vals).reduce((s, v) => s + (Number(v) || 0), 0));
-  };
   const opts = (k) => [{ value: '', label: '—' }, ...state.meta.employeeOptions[k].map((x) => ({ value: x, label: x }))];
   const ptOpts = [{ value: '', label: `Company default (${(state.meta.ptStates.find((s) => s.code === c.ptState) || {}).label || 'None'})` }, ...state.meta.ptStates.map((s) => ({ value: s.code, label: s.label }))];
   const personal = form([
@@ -373,8 +390,7 @@ function employeeModal(emp) {
     { key: 'manager', label: 'Reporting manager' },
     { key: 'doj', label: 'Date of joining', type: 'date', required: true },
     { key: 'exitDate', label: 'Exit / last working date', type: 'date' },
-    { key: 'exitReason', label: 'Exit reason', type: 'select', options: ['', 'Resignation', 'Termination', 'Retirement', 'Death', 'Absconding', 'Contract end'].map((x) => ({ value: x, label: x || '—' })) },
-    { key: 'ctcAnnual', label: 'Annual CTC (₹)', type: 'number', help: 'Optional. Letters default to gross × 12.' }
+    { key: 'exitReason', label: 'Exit reason', type: 'select', options: ['', 'Resignation', 'Termination', 'Retirement', 'Death', 'Absconding', 'Contract end'].map((x) => ({ value: x, label: x || '—' })) }
   ], emp);
   const statutory = form([
     { key: 'pfApplicable', label: 'PF applicable', type: 'checkbox' },
@@ -404,9 +420,23 @@ function employeeModal(emp) {
     { key: 'bankAccount', label: 'Account number' },
     { key: 'bankIfsc', label: 'IFSC' }
   ], emp);
-  const salary = form(state.meta.fixedComponents.map((x) => ({ key: `salary.${x.key}`, label: `${x.label} (monthly)`, type: 'number', onInput: updateTotal })), emp);
+  // Salary: new employees get the editor (salary rights only); existing ones show the
+  // current structure with a button to the salary setup (revisions with effective date).
+  let newSalary = null;
+  let salaryNode;
+  if (isNew) {
+    if (canSalary()) {
+      newSalary = salaryEditor({ template: { ...state.meta.defaultSalaryTemplate, ...(c.salaryTemplate || {}) }, opts: { pfCeiling: 25000, esiCeiling: 21000, ctcIncludesGratuity: !!c.ctcIncludesGratuity } });
+      salaryNode = h('div', {}, h('p', { class: 'help' }, 'Applies from the date of joining. Later changes are made as revisions with an effective date.'), newSalary.node);
+    } else salaryNode = h('p', { class: 'help' }, 'Salary is set by a login with salary rights (master, or staff given the right in Users & Logins) after the employee is added.');
+  } else {
+    const g = monthlyGross(emp);
+    salaryNode = h('div', {},
+      g ? salaryBreakup({ salary: emp.salary || {}, gross: g, ctcAnnual: emp.ctcAnnual || 0, employer: null }, { noCtc: !emp.ctcAnnual }) : h('p', { class: 'help' }, 'No salary set yet.'),
+      h('button', { class: 'btn-sm', type: 'button', style: 'margin-top:8px', onclick: () => salaryModal(emp, () => { document.querySelectorAll('.modal-backdrop').forEach((m) => m.remove()); render(); }) },
+        canSalary() ? (g ? 'Revise salary / history…' : 'Set salary…') : 'Salary history…'));
+  }
   const leaveOpening = form((c.leaveTypes || []).filter((t) => t.paid).map((t) => ({ key: `leaveOpening.${t.code}`, label: `${t.name} opening balance`, type: 'number' })), emp);
-  updateTotal();
 
   // Nominees (PF Form 2 / ESI / gratuity): any number of rows, shares must total 100%.
   const nominees = JSON.parse(JSON.stringify(emp.nominees || []));
@@ -429,7 +459,7 @@ function employeeModal(emp) {
         h('td', {}, cell(n, 'sharePercent', { type: 'number', min: 0, max: 100, style: 'width:70px' })),
         h('td', {}, cell(n, 'phone', { style: 'width:110px' })),
         h('td', {}, cell(n, 'address', { style: 'width:170px' })),
-        h('td', {}, h('button', { class: 'btn-sm btn-danger', type: 'button', onclick: () => { nominees.splice(i, 1); drawNominees(); } }, 'Remove'))))))) : null,
+        h('td', {}, h('button', { class: 'btn-sm btn-danger', type: 'button', onclick: () => { nominees.splice(i, 1); drawNominees(); } }, 'Remove'))))))) : '',
     h('div', { class: 'toolbar', style: 'margin-top:8px' },
       h('button', { class: 'btn-sm', type: 'button', onclick: () => { nominees.push({ name: '', relationship: '', dob: '', sharePercent: nominees.length ? 0 : 100, phone: '', address: '' }); drawNominees(); } }, '+ Add nominee'), shareNote));
     updateShare();
@@ -439,24 +469,36 @@ function employeeModal(emp) {
   const body = h('div', {},
     h('fieldset', {}, h('legend', {}, 'Personal'), personal.node),
     h('fieldset', {}, h('legend', {}, 'Employment'), job.node),
-    h('fieldset', {}, h('legend', {}, 'Salary structure'), salary.node, h('p', {}, 'Monthly gross: ', totalEl)),
+    h('fieldset', {}, h('legend', {}, 'Salary structure'), salaryNode),
     h('fieldset', {}, h('legend', {}, 'Statutory (PF / ESI / PT / Tax)'), statutory.node),
     h('fieldset', {}, h('legend', {}, 'Reimbursements'), reimb.node),
     h('fieldset', {}, h('legend', {}, 'Nominees (PF / ESI / gratuity)'), nomWrap),
     h('fieldset', {}, h('legend', {}, 'Bank'), bank.node),
     h('fieldset', {}, h('legend', {}, 'Leave opening balances (carried forward)'), leaveOpening.node));
 
-  const read = () => ({ ...personal.read(), ...job.read(), ...statutory.read(), ...bank.read(), ...reimb.read(), ...salary.read(), ...leaveOpening.read(), nominees });
+  const read = () => ({ ...personal.read(), ...job.read(), ...statutory.read(), ...bank.read(), ...reimb.read(), ...leaveOpening.read(), nominees, ...(newSalary ? { salarySetup: newSalary.read() } : {}) });
   modal({
     title: isNew ? 'Add employee' : `${emp.name} (${emp.code})`,
     body,
     readOnly: !canEdit(),
-    left: isNew ? [] : [{ label: 'Delete', cls: 'btn-danger', onClick: () => confirmBox(`Delete ${emp.name}? Prefer setting an exit date for anyone who has been paid.`, async () => { await capi('DELETE', `/employees/${emp.id}`); toast('Employee deleted.'); render(); }), close: true }],
+    left: isNew ? [] : [
+      { label: 'Delete', cls: 'btn-danger', onClick: () => confirmBox(`Delete ${emp.name}? Prefer setting an exit date for anyone who has been paid.`, async () => { await capi('DELETE', `/employees/${emp.id}`); toast('Employee deleted.'); render(); }), close: true },
+      ...(canEdit() ? [{ label: 'Send documents…', onClick: () => { docsModal(emp).catch(fail); return false; }, close: false }] : [])],
     actions: [{ label: isNew ? 'Add employee' : 'Save', cls: 'btn-primary', onClick: async () => {
-      if (isNew) await capi('POST', '/employees', read()); else await capi('PUT', `/employees/${emp.id}`, read());
-      toast('Employee saved.'); render();
+      const v = read();
+      if (newSalary && v.salarySetup.mode === 'formula' && !Number(v.salarySetup.total)) delete v.salarySetup;
+      const saved = isNew ? await capi('POST', '/employees', v) : await capi('PUT', `/employees/${emp.id}`, v);
+      toast('Employee saved.'); await render();
+      // Offer the joining pack for a new joiner, and the exit pack once an exit date is set.
+      if (isNew) offerDocs(saved, 'joining', `${saved.name} added. Send the offer letter, appointment letter and NDA now?`);
+      else if (saved.exitDate && !emp.exitDate) offerDocs(saved, 'exit', `Exit date set for ${saved.name}. Send the relieving letter, experience certificate, exit undertaking and F&F statement now?`);
     } }]
   });
+}
+
+function offerDocs(emp, pack, message) {
+  modal({ title: pack === 'exit' ? 'Exit documents' : 'Joining documents', narrow: true, body: h('p', {}, message),
+    actions: [{ label: 'Yes, prepare documents', cls: 'btn-primary', onClick: () => { docsModal(emp, pack).catch(fail); } }] });
 }
 
 function importModal() {
@@ -524,7 +566,7 @@ PAGES.payroll = async (runId) => {
 };
 
 const INPUT_COLS = [
-  { key: 'lopDays', label: 'LOP days' }, { key: 'arrears', label: 'Arrears' }, { key: 'overtime', label: 'Overtime' },
+  { key: 'lopDays', label: 'LOP days' }, { key: 'arrears', label: 'Arrears (Basic/DA)' }, { key: 'arrearsOther', label: 'Arrears (allow.)' }, { key: 'overtime', label: 'Overtime' },
   { key: 'incentive', label: 'Incentive' }, { key: 'bonus', label: 'Bonus' }, { key: 'reimbursement', label: 'Reimb.' },
   { key: 'loanRecovery', label: 'Loan EMI' }, { key: 'otherDeduction', label: 'Other ded.' }, { key: 'tdsOverride', label: 'TDS' }
 ];
@@ -563,13 +605,13 @@ async function runPage(runId) {
   } }, 'Save & recalculate');
 
   const cell = (row, key) => {
-    const auto = (key === 'lopDays' && !row.input.lopManual) || (key === 'loanRecovery' && !row.input.loanManual) || (key === 'reimbursement' && !row.input.reimbManual);
+    const auto = (key === 'lopDays' && !row.input.lopManual) || (key === 'loanRecovery' && !row.input.loanManual) || (key === 'reimbursement' && !row.input.reimbManual) || ((key === 'arrears' || key === 'arrearsOther') && row.input.arrearsAuto && !row.input.arrearsManual);
     const val = row.input[key];
     return h('input', {
       type: 'number', min: 0, step: key === 'lopDays' ? 0.5 : 1, disabled: locked,
       value: key === 'tdsOverride' ? (val === undefined || val === '' ? '' : val) : (val || ''),
       placeholder: key === 'tdsOverride' ? String(row.result.tdsEstimate) : '0',
-      title: auto ? 'Auto-filled (from approved unpaid leave / active loans / approved expense claims). Editing overrides it.' : (key === 'tdsOverride' ? 'Blank = auto estimate' : ''),
+      title: auto ? (key.startsWith('arrears') ? `Auto: salary revision arrears for ${(row.arrearsDetail || []).map((d) => monthLabel(d.month)).join(', ')}. Editing overrides it.` : 'Auto-filled (from approved unpaid leave / active loans / approved expense claims). Editing overrides it.') : (key === 'tdsOverride' ? 'Blank = auto estimate' : ''),
       oninput: (e) => { changes[row.employeeId] = { ...(changes[row.employeeId] || {}), [key]: e.target.value }; e.target.classList.add('changed'); saveBtn.disabled = false; }
     });
   };
@@ -584,7 +626,7 @@ async function runPage(runId) {
       h('td', { class: 'num' }, num(row.result.gross)), h('td', { class: 'num' }, num(row.result.deductions.pf + row.result.deductions.vpf)),
       h('td', { class: 'num' }, num(row.result.deductions.esi)), h('td', { class: 'num' }, num(row.result.deductions.pt)), h('td', { class: 'num' }, num(row.result.deductions.tds)),
       h('td', { class: 'num' }, num(row.result.totalDeductions)), h('td', { class: 'num' }, h('strong', {}, num(row.result.net))),
-      h('td', {}, !locked && (row.input.lopManual || row.input.loanManual || row.input.reimbManual) ? h('button', { class: 'btn-sm', title: 'Reset LOP / loan EMI / reimbursements to automatic', onclick: async () => { await capi('PUT', `/runs/${run.id}`, { inputs: { [row.employeeId]: { resetAuto: true } } }); render(); } }, '↺ auto') : '')))),
+      h('td', {}, !locked && (row.input.lopManual || row.input.loanManual || row.input.reimbManual || row.input.arrearsManual) ? h('button', { class: 'btn-sm', title: 'Reset LOP / loan EMI / reimbursements to automatic', onclick: async () => { await capi('PUT', `/runs/${run.id}`, { inputs: { [row.employeeId]: { resetAuto: true } } }); render(); } }, '↺ auto') : '')))),
     h('tfoot', {}, h('tr', {}, h('td', {}, `Total (${T.employees})`), h('td', {}), INPUT_COLS.map(() => h('td', {})),
       [T.gross, T.pfEmployee + T.vpf, T.esiEmployee, T.pt, T.tds, T.deductions, T.net].map((v) => h('td', { class: 'num' }, num(v))), h('td', {})))));
 
@@ -891,6 +933,201 @@ PAGES.letters = async () => {
 };
 
 // ------------------------------------------------------------------ boot
+// ------------------------------------------------------------------ statutory limits
+const canSalary = () => !!(state.user && state.user.canEditSalary);
+
+PAGES.limits = async () => {
+  const data = await api('GET', '/api/statutory');
+  const fields = data.fields;
+  let rows = JSON.parse(JSON.stringify(data.rows)).sort((a, b) => b.from.localeCompare(a.from));
+  const wrap = h('div');
+  const editable = isMaster();
+  const draw = () => wrap.replaceChildren(h('div', { class: 'table-wrap' }, h('table', {},
+    h('thead', {}, h('tr', {}, h('th', {}, 'Applies from (wage month)'), fields.map((f) => h('th', { class: 'num', style: 'min-width:90px' }, f.label)), h('th', {}, 'Note / notification'), editable ? h('th', {}) : null)),
+    h('tbody', {}, rows.map((r, i) => h('tr', {},
+      h('td', {}, editable ? h('input', { type: 'month', value: r.from, oninput: (e) => { r.from = e.target.value; } }) : monthLabel(r.from)),
+      fields.map((f) => h('td', { class: 'num' }, editable ? h('input', { type: 'number', step: 'any', value: r[f.key], style: 'width:90px', oninput: (e) => { r[f.key] = e.target.value; } }) : num(r[f.key]))),
+      h('td', {}, editable ? h('input', { value: r.note || '', style: 'min-width:220px', oninput: (e) => { r.note = e.target.value; } }) : (r.note || '')),
+      editable ? h('td', {}, rows.length > 1 ? h('button', { class: 'btn-sm btn-danger', onclick: () => { rows.splice(i, 1); draw(); } }, 'Remove') : null) : null))))));
+  draw();
+  const addRow = () => {
+    const latest = rows[0] || data.defaults[data.defaults.length - 1];
+    const d = new Date(); const next = `${d.getFullYear()}-${String(d.getMonth() + 2 > 12 ? 1 : d.getMonth() + 2).padStart(2, '0')}`;
+    rows.unshift({ ...latest, from: d.getMonth() === 11 ? `${d.getFullYear() + 1}-01` : next, note: '' });
+    draw();
+  };
+  const save = async () => { try { await api('PUT', '/api/statutory', { rows }); toast('Statutory limits saved. Draft payrolls use them when reopened.'); render(); } catch (e) { fail(e); } };
+  return h('div', {},
+    pageHead('Statutory Limits', 'PF / ESI ceilings and rates, by wage month',
+      editable && h('button', { onclick: addRow }, '+ New limits from a month'),
+      editable && data.customised && h('button', { onclick: () => confirmBox('Go back to the built-in limits? Your edits to this table will be lost.', async () => { await api('DELETE', '/api/statutory'); render(); }, 'Reset') }, 'Reset to built-in'),
+      editable && h('button', { class: 'btn-primary', onclick: save }, 'Save')),
+    h('div', { class: 'info' }, 'When the government changes a limit, add a row from the wage month it applies to — earlier months keep the old figures, so past payrolls and arrears stay correct. ',
+      'The EPF wage ceiling became ₹25,000 by notification S.O. 5109(E) dated 17-Sep-2026; it is set here from wage month October 2026. Change the month if your PF consultant advises otherwise.'),
+    !editable && h('p', { class: 'help' }, 'Only the master login can change these.'),
+    h('div', { class: 'card' }, wrap));
+};
+
+// ------------------------------------------------------------------ salary setup & revisions
+function salaryBreakup(result, opts = {}) {
+  if (!result) return h('div');
+  if (result.errors && result.errors.length) return h('div', { class: 'notice' }, result.errors.join(' '));
+  const comps = state.meta.fixedComponents.filter((c) => result.salary[c.key]);
+  return h('div', { class: 'table-wrap' }, h('table', {},
+    h('thead', {}, h('tr', {}, h('th', {}, 'Component'), h('th', { class: 'num' }, 'Monthly'), h('th', { class: 'num' }, 'Annual'))),
+    h('tbody', {},
+      comps.map((c) => h('tr', {}, h('td', {}, c.label), h('td', { class: 'num' }, num(result.salary[c.key])), h('td', { class: 'num' }, num(result.salary[c.key] * 12)))),
+      h('tr', {}, h('td', {}, h('strong', {}, 'Gross salary')), h('td', { class: 'num' }, h('strong', {}, num(result.gross))), h('td', { class: 'num' }, h('strong', {}, num(result.gross * 12)))),
+      result.employer && result.employer.pf ? h('tr', {}, h('td', {}, 'Employer PF (12%)'), h('td', { class: 'num' }, num(result.employer.pf)), h('td', { class: 'num' }, num(result.employer.pf * 12))) : null,
+      result.employer && result.employer.esi ? h('tr', {}, h('td', {}, 'Employer ESI'), h('td', { class: 'num' }, num(result.employer.esi)), h('td', { class: 'num' }, num(result.employer.esi * 12))) : null,
+      result.employer && result.employer.gratuity ? h('tr', {}, h('td', {}, 'Gratuity provision (4.81%)'), h('td', { class: 'num' }, num(result.employer.gratuity)), h('td', { class: 'num' }, num(result.employer.gratuity * 12))) : null,
+      opts.noCtc ? null : h('tr', {}, h('td', {}, h('strong', {}, 'Cost to company (CTC)')), h('td', { class: 'num' }, num(result.ctcAnnual / 12)), h('td', { class: 'num' }, h('strong', {}, num(result.ctcAnnual)))))));
+}
+
+// The editor used both for a new employee and for a revision.
+function salaryEditor({ template, opts, start = {}, withDate }) {
+  const comps = state.meta.fixedComponents;
+  const formulas = { ...template, ...(start.formulas || {}) };
+  const base = form([
+    ...(withDate ? [{ key: 'effectiveFrom', label: 'Effective from', type: 'date', required: true, help: 'The date the new salary applies from. An earlier date creates arrears automatically in the next payroll.' }] : []),
+    { key: 'mode', label: 'How to set it', type: 'select', options: [{ value: 'formula', label: 'Total amount + formulas' }, { value: 'manual', label: 'Enter each component' }] },
+    { key: 'totalType', label: 'Total is', type: 'select', options: [{ value: 'gross', label: 'Monthly gross salary' }, { value: 'ctc', label: 'Annual CTC' }] },
+    { key: 'total', label: 'Total amount (₹)', type: 'number' },
+    ...(withDate ? [{ key: 'note', label: 'Reason / note', placeholder: 'e.g. Annual increment 2027', wide: true }] : [])
+  ], { mode: 'formula', totalType: 'gross', ...start });
+  const fInputs = {}, mInputs = {};
+  const preview = h('div');
+  const formulaGrid = h('div', { class: 'form-grid' }, comps.map((c) => {
+    fInputs[c.key] = h('input', { value: formulas[c.key] || '0', oninput: () => update() });
+    return h('div', { class: 'field' }, h('label', {}, c.label), fInputs[c.key]);
+  }));
+  const manualGrid = h('div', { class: 'form-grid' }, comps.map((c) => {
+    mInputs[c.key] = h('input', { type: 'number', value: (start.salary || {})[c.key] || '', oninput: () => update() });
+    return h('div', { class: 'field' }, h('label', {}, `${c.label} (monthly)`), mInputs[c.key]);
+  }));
+  const fHelp = h('p', { class: 'help' }, 'Formulas: GROSS × 50% is written GROSS * 50%. Use GROSS, CTC, or any component above (BASIC, DA, HRA…), MIN(), MAX(), ROUND(). BALANCE = whatever is left of the total. Defaults come from Company Settings → Salary formulas.');
+  const field = (k) => base.inputs.find((x) => x.s.key === k).input;
+  const read = () => {
+    const v = base.read();
+    const out = { ...v, formulas: {}, salary: {} };
+    for (const c of comps) { out.formulas[c.key] = fInputs[c.key].value; out.salary[c.key] = Number(mInputs[c.key].value) || 0; }
+    return out;
+  };
+  const compute = () => {
+    const v = read();
+    if (v.mode === 'manual') return window.SalaryCalc.compute({ total: Object.values(v.salary).reduce((a, b) => a + b, 0), formulas: Object.fromEntries(comps.map((c) => [c.key, String(v.salary[c.key])])), opts });
+    if (!Number(v.total)) return null;
+    return window.SalaryCalc.compute({ total: v.total, totalType: v.totalType, formulas: v.formulas, opts });
+  };
+  function update() {
+    const manual = field('mode').value === 'manual';
+    formulaWrap.hidden = manual; manualGrid.hidden = !manual;
+    field('totalType').closest('.field').hidden = manual; field('total').closest('.field').hidden = manual;
+    preview.replaceChildren(salaryBreakup(compute()));
+  }
+  const formulaWrap = h('div', {}, h('h3', {}, 'Formulas'), fHelp, formulaGrid);
+  ['mode', 'totalType', 'total'].forEach((k) => { field(k).addEventListener('input', update); field(k).addEventListener('change', update); });
+  const node = h('div', {}, base.node, formulaWrap, manualGrid, h('h3', {}, 'Resulting structure'), preview);
+  setTimeout(update);
+  return { node, read, compute };
+}
+
+async function salaryModal(emp, onChange) {
+  const d = await capi('GET', `/employees/${emp.id}/salary`);
+  const latest = d.revisions[0];
+  const history = table([
+    { label: 'Effective from', render: (r) => (r.effectiveFrom ? dmy(r.effectiveFrom) : '—') },
+    { label: 'Monthly gross', num: true, render: (r) => num(r.gross) },
+    { label: 'Annual CTC', num: true, render: (r) => (r.ctcAnnual ? num(r.ctcAnnual) : '—') },
+    { label: 'How', render: (r) => (r.mode === 'manual' ? 'Components' : `${r.totalType === 'ctc' ? 'CTC' : 'Gross'} + formulas`) },
+    { label: 'Note', key: 'note' },
+    { label: 'By', render: (r) => [r.by || '', r.at ? h('div', { class: 'help' }, dmy(r.at.slice(0, 10))) : null] },
+    { label: '', render: (r) => (d.canEdit && r.id !== 'legacy' && d.revisions.length > 1 ? h('button', { class: 'btn-sm btn-danger', onclick: (e) => { e.stopPropagation(); confirmBox(`Delete the salary w.e.f. ${dmy(r.effectiveFrom)}? Draft payrolls will be recalculated.`, async () => { await capi('DELETE', `/employees/${emp.id}/salary-revisions/${r.id}`); toast('Deleted.'); onChange && onChange(); }); } }, 'Delete') : '') }
+  ], d.revisions, { onRow: (r) => modal({ title: `Salary w.e.f. ${dmy(r.effectiveFrom)}`, narrow: true, body: salaryBreakup({ salary: r.salary, gross: r.gross, ctcAnnual: r.ctcAnnual, employer: null }, { noCtc: !r.ctcAnnual }) }), empty: 'No salary set yet.' });
+  const current = h('div', {}, h('h3', {}, 'Current structure'), salaryBreakup({ salary: d.current, gross: Object.values(d.current).reduce((a, b) => a + (Number(b) || 0), 0), ctcAnnual: emp.ctcAnnual || 0, employer: null }, { noCtc: !emp.ctcAnnual }));
+  if (!d.canEdit) {
+    modal({ title: `Salary — ${emp.name}`, body: h('div', {}, h('div', { class: 'readonly-note' }, 'View only — only logins with salary rights (set by the master in Users & Logins) can change salaries.'), current, h('h3', {}, 'History'), history) });
+    return;
+  }
+  const nextMonth = (() => { const t = new Date(); return new Date(Date.UTC(t.getFullYear(), t.getMonth() + 1, 1)).toISOString().slice(0, 10); })();
+  const ed = salaryEditor({
+    template: d.template, opts: d.opts, withDate: true,
+    start: { effectiveFrom: latest ? nextMonth : emp.doj, mode: latest && latest.mode === 'manual' ? 'manual' : 'formula', totalType: (latest && latest.totalType) || 'gross', total: latest ? latest.total : '', formulas: (latest && latest.formulas) || {}, salary: d.current }
+  });
+  modal({
+    title: `Salary — ${emp.name} (${emp.code})`,
+    body: h('div', { class: 'grid two' },
+      h('div', {}, h('h3', {}, latest ? 'Revise salary' : 'Set salary'), ed.node),
+      h('div', {}, current, h('h3', {}, 'History'), history)),
+    actions: [{ label: 'Save salary', cls: 'btn-primary', onClick: async () => {
+      const r = ed.compute();
+      if (r && r.errors.length) throw new Error(r.errors.join(' '));
+      await capi('POST', `/employees/${emp.id}/salary-revisions`, ed.read());
+      toast('Salary saved.'); onChange && onChange();
+    } }]
+  });
+}
+
+// ------------------------------------------------------------------ joining / exit documents
+async function docsModal(emp, packKey) {
+  const d = await capi('GET', `/employees/${emp.id}/documents`);
+  let pack = packKey || (emp.exitDate ? 'exit' : 'joining');
+  const box = h('div');
+  const draw = () => {
+    const p = d.packs[pack];
+    const docBoxes = p.docs.map((doc) => {
+      const cb = h('input', { type: 'checkbox', checked: true, value: doc.key, onchange: () => { fnfBox.hidden = !docBoxes.some((x) => x.cb.checked && x.cb.value === 'fnf'); } });
+      const href = doc.key === 'fnf' ? curl(`/fnf/${emp.id}.pdf`) : curl(`/letters/${doc.key}/${emp.id}.pdf`);
+      return { cb, node: h('label', { style: 'display:flex;gap:8px;align-items:center;color:var(--text);margin-bottom:6px' }, cb, doc.title, h('a', { href, target: '_blank', class: 'help' }, 'preview')) };
+    });
+    const f = form([
+      { key: 'to', label: 'Employee email', type: 'email' },
+      { key: 'cc', label: 'CC (comma separated)', help: 'Default CC comes from Company Settings → Documents & email.' },
+      { key: 'whatsapp', label: 'WhatsApp number', help: '10-digit mobile' },
+      { key: 'subject', label: 'Email subject', wide: true },
+      { key: 'message', label: 'Message', type: 'textarea', rows: 7, wide: true }
+    ], { to: d.to, cc: d.cc, whatsapp: d.whatsapp, subject: d.subjects[pack], message: d.messages[pack] });
+    const fnf = form([
+      { key: 'lastWorkingDay', label: 'Last working day', type: 'date' },
+      { key: 'noticeShortfallDays', label: 'Notice shortfall (days)', type: 'number' },
+      { key: 'otherPayable', label: 'Other payable (₹)', type: 'number', help: 'Salary for the last month, bonus, etc.' },
+      { key: 'otherRecoverable', label: 'Other recoverable (₹)', type: 'number' }
+    ], { lastWorkingDay: emp.exitDate });
+    const fnfBox = h('fieldset', { hidden: !p.docs.some((x) => x.key === 'fnf') }, h('legend', {}, 'Full & final figures'), fnf.node);
+    box.replaceChildren(...[
+      pack === 'exit' && !emp.exitDate ? h('div', { class: 'notice' }, 'Set the exit / last working date on the employee first.') : null,
+      h('fieldset', {}, h('legend', {}, 'Documents'), docBoxes.map((x) => x.node)),
+      fnfBox,
+      h('fieldset', {}, h('legend', {}, 'Send to'), f.node,
+        h('p', { class: 'help' }, d.emailConfigured
+          ? 'The email is sent from the app with the PDFs attached and the CC marked. WhatsApp opens with the message and a secure download link — press Send there.'
+          : 'Email sending is not set up yet, so your email app will open with To, CC, subject and a secure download link filled in (attach nothing — the link has the PDFs). WhatsApp opens with the message and link — press Send there.')),
+      d.log.length ? h('fieldset', {}, h('legend', {}, 'Sent earlier'), h('ul', { class: 'help' }, d.log.slice(0, 8).map((l) => h('li', {}, `${dmy(l.at.slice(0, 10))} — ${l.docs.join(', ')} — ${l.emailSent ? `emailed to ${l.to}${l.cc ? ` (cc ${l.cc})` : ''}` : 'link created'}${l.whatsapp ? ' · WhatsApp' : ''} · by ${l.by}`)))) : null].filter(Boolean));
+    box.read = () => ({ pack, docs: docBoxes.filter((x) => x.cb.checked).map((x) => x.cb.value), ...f.read(), fnf: fnf.read() });
+  };
+  const packSel = h('select', { onchange: (e) => { pack = e.target.value; draw(); } }, Object.entries(d.packs).map(([k, p]) => h('option', { value: k }, p.title)));
+  packSel.value = pack;
+  draw();
+  modal({
+    title: `Send documents — ${emp.name}`,
+    body: h('div', {}, h('div', { class: 'field', style: 'max-width:260px' }, h('label', {}, 'Which documents'), packSel), box),
+    actions: [{ label: 'Send', cls: 'btn-primary', onClick: async () => {
+      const r = await capi('POST', `/employees/${emp.id}/documents/send`, box.read());
+      const copy = h('button', { class: 'btn-sm', onclick: async () => { try { await navigator.clipboard.writeText(r.link); toast('Link copied.'); } catch (e) { toast('Copy the link from the box.'); } } }, 'Copy link');
+      modal({
+        title: 'Documents ready', narrow: true,
+        body: h('div', {},
+          r.emailSent ? h('div', { class: 'info' }, '✓ Email sent with the documents attached.') : null,
+          r.emailError ? h('div', { class: 'notice' }, `Email could not be sent: ${r.emailError}`) : null,
+          h('p', {}, 'Secure download link (valid 30 days):'), h('input', { value: r.link, readonly: true, style: 'width:100%' }), h('div', { style: 'margin-top:6px' }, copy),
+          h('div', { class: 'toolbar', style: 'margin-top:14px' },
+            r.waUrl ? h('a', { class: 'btn btn-primary', href: r.waUrl, target: '_blank', rel: 'noopener' }, 'Open WhatsApp') : null,
+            r.mailtoUrl ? h('a', { class: 'btn', href: r.mailtoUrl }, 'Open in my email app') : null))
+      });
+    } }]
+  });
+}
+
 // ------------------------------------------------------------------ reimbursements
 const isEmployee = () => state.user && state.user.role === 'employee';
 const CLAIM_PILL = { submitted: ['pending', 'waiting for approval'], approved: ['open', 'approved — to be paid'], paid: ['approved', 'paid'], rejected: ['rejected', 'rejected'] };
@@ -1196,8 +1433,10 @@ function userModal(u) {
       { value: 'employee', label: 'Employee — submits own expense claims only' },
       { value: 'master', label: 'Master — full control' }] },
     ...(isNew ? [{ key: 'password', label: 'Temporary password', type: 'text', help: 'They must change it at first login. 8+ chars, letters and numbers.' }] : []),
+    { key: 'canEditSalary', label: 'Can set and revise salaries', type: 'checkbox', help: 'Staff only. Everyone else sees salaries as view-only. The master can always.' },
     ...(isNew ? [] : [{ key: 'active', label: 'Login enabled', type: 'checkbox' }])
   ], u);
+  const salaryBox = f.inputs.find((x) => x.s.key === 'canEditSalary').input.closest('.field');
   const roleSel = f.inputs.find((x) => x.s.key === 'role').input;
   const allBox = h('input', { type: 'checkbox', checked: !!u.allCompanies });
   const allLabel = h('label', { style: 'color:var(--text);display:flex;gap:6px;align-items:center;margin-bottom:8px' }, allBox, 'All companies (including ones added later)');
@@ -1222,6 +1461,7 @@ function userModal(u) {
     empScope.hidden = r !== 'employee';
     scope.hidden = r === 'master' || r === 'employee';
     allLabel.hidden = r !== 'staff';
+    salaryBox.hidden = r !== 'staff';
     checks.forEach((l) => { l.querySelector('input').disabled = r === 'staff' && allBox.checked; });
   };
   roleSel.addEventListener('change', sync); allBox.addEventListener('change', sync); sync();

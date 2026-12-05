@@ -24,8 +24,8 @@ test('full month, below PF ceiling, ESI covered', () => {
   assert.equal(r.net, 18000 - 1200 - 135 - 200);
 });
 
-test('PF wages capped at 15,000; ESI not applicable above 21,000', () => {
-  const r = e.computeEmployeePay(emp({ salary: { basic: 30000, hra: 12000, special: 8000 } }), company, '2026-11', {});
+test('PF wages capped at 15,000 (before Oct 2026); ESI not applicable above 21,000', () => {
+  const r = e.computeEmployeePay(emp({ salary: { basic: 30000, hra: 12000, special: 8000 } }), company, '2026-09', {});
   assert.equal(r.pf.epfWages, 15000);
   assert.equal(r.pf.employee, 1800);
   assert.equal(r.pf.eps, 1250);
@@ -35,7 +35,7 @@ test('PF wages capped at 15,000; ESI not applicable above 21,000', () => {
 });
 
 test('PF on actual wages when not restricted', () => {
-  const r = e.computeEmployeePay(emp({ pfOnActual: true, salary: { basic: 30000 } }), company, '2026-11', {});
+  const r = e.computeEmployeePay(emp({ pfOnActual: true, salary: { basic: 30000 } }), company, '2026-09', {});
   assert.equal(r.pf.employee, 3600);
   assert.equal(r.pf.eps, 1250); // EPS stays capped
   assert.equal(r.pf.employerEpf, 3600 - 1250);
@@ -115,4 +115,29 @@ test('gratuity after 5+ years (15/26 × Basic+DA × years)', () => {
   assert.equal(f.leaveEncashment, 10000);
   const g = e.fullAndFinal({ emp: emp({ doj: '2024-01-01' }), lastWorkingDay: '2026-08-31' });
   assert.equal(g.gratuity, 0);
+});
+
+test('PF ceiling ₹25,000 from Oct 2026, and an edited limits table is honoured', () => {
+  const r = e.computeEmployeePay(emp({ salary: { basic: 30000, hra: 12000 } }), company, '2026-11', {});
+  assert.equal(r.pf.epfWages, 25000);
+  assert.equal(r.pf.employee, 3000);
+  assert.equal(r.pf.eps, 2083);
+  assert.equal(r.pf.edli, 125);
+  const table = [{ ...e.DEFAULT_LIMITS[0] }, { ...e.DEFAULT_LIMITS[0], from: '2026-11', pfCeiling: 20000, epsCeiling: 20000, edliCeiling: 20000 }];
+  const r2 = e.computeEmployeePay(emp({ salary: { basic: 30000 } }), company, '2026-11', {}, e.limitsFor('2026-11', table));
+  assert.equal(r2.pf.employee, 2400);
+  assert.equal(e.limitsFor('2026-10', table).pfCeiling, 15000);
+});
+
+test('salary revision mid-month is pro-rated by calendar days', () => {
+  const x = emp({ salaryRevisions: [
+    { effectiveFrom: '2025-01-01', salary: { basic: 15000, hra: 6000 } },
+    { effectiveFrom: '2026-11-21', salary: { basic: 18000, hra: 7200 } }
+  ] });
+  const oct = e.computeEmployeePay(x, company, '2026-10', {});
+  assert.equal(oct.earnings.basic, 15000);
+  const nov = e.computeEmployeePay(x, company, '2026-11', {});
+  assert.equal(nov.earnings.basic, 15000 * 20 / 30 + 18000 * 10 / 30); // 16000
+  assert.ok(nov.warnings.some((w) => /revised/.test(w)));
+  assert.equal(e.computeEmployeePay(x, company, '2026-12', {}).earnings.hra, 7200);
 });

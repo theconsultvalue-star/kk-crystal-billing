@@ -2,15 +2,42 @@
 // ESI, Professional Tax, LWF, TDS estimate, loan recovery, F&F.
 // Pure functions only — no I/O — so every rule here is unit-testable.
 
-const PF_CEILING = 15000;
-const ESI_CEILING = 21000;
-const ESI_CEILING_PWD = 25000;
-const ESI_EE_RATE = 0.0075;
-const ESI_ER_RATE = 0.0325;
-const ESI_EE_EXEMPT_DAILY = 176; // avg daily wage at/below which employee share is nil
-const PF_ADMIN_RATE = 0.005;
-const PF_ADMIN_MIN = 500;
-const EDLI_RATE = 0.005;
+// Statutory limits change by notification, so they are a dated table: each
+// row applies from its wage month until the next row. The master can edit
+// the table in the app (Setup → Statutory Limits); these are the defaults.
+// Rates are in percent.
+const LIMIT_FIELDS = [
+  { key: 'pfCeiling', label: 'EPF wage ceiling (₹/month)' },
+  { key: 'epsCeiling', label: 'EPS (pension) wage ceiling (₹/month)' },
+  { key: 'edliCeiling', label: 'EDLI wage ceiling (₹/month)' },
+  { key: 'esiCeiling', label: 'ESI coverage limit (₹/month gross)' },
+  { key: 'esiCeilingPwd', label: 'ESI limit for persons with disability (₹)' },
+  { key: 'esiExemptDaily', label: 'ESI: no employee share at or below (₹/day)' },
+  { key: 'esiEeRate', label: 'ESI employee rate (%)' },
+  { key: 'esiErRate', label: 'ESI employer rate (%)' },
+  { key: 'edliRate', label: 'EDLI rate (%)' },
+  { key: 'pfAdminRate', label: 'PF admin charges (%)' },
+  { key: 'pfAdminMin', label: 'PF admin charges minimum (₹/month)' }
+];
+const DEFAULT_LIMITS = [
+  { from: '2014-09', pfCeiling: 15000, epsCeiling: 15000, edliCeiling: 15000, esiCeiling: 21000, esiCeilingPwd: 25000, esiExemptDaily: 176,
+    esiEeRate: 0.75, esiErRate: 3.25, edliRate: 0.5, pfAdminRate: 0.5, pfAdminMin: 500, note: 'EPF ceiling ₹15,000 (Sep 2014); ESI rates from Jul 2019' },
+  { from: '2026-10', pfCeiling: 25000, epsCeiling: 25000, edliCeiling: 25000, esiCeiling: 21000, esiCeilingPwd: 25000, esiExemptDaily: 176,
+    esiEeRate: 0.75, esiErRate: 3.25, edliRate: 0.5, pfAdminRate: 0.5, pfAdminMin: 500, note: 'EPF wage ceiling ₹25,000 — S.O. 5109(E) dated 17-Sep-2026' }
+];
+// Kept for reference/tests: the ceilings of the first row.
+const PF_CEILING = DEFAULT_LIMITS[0].pfCeiling;
+const ESI_CEILING = DEFAULT_LIMITS[0].esiCeiling;
+
+/** The limits that apply to a wage month, from a dated table (default: built-in). */
+function limitsFor(month, table) {
+  const rows = (table && table.length ? table : DEFAULT_LIMITS).slice().sort((a, b) => a.from.localeCompare(b.from));
+  let cur = rows[0];
+  for (const r of rows) if (r.from <= month) cur = r;
+  const out = { ...DEFAULT_LIMITS[0], ...cur };
+  for (const f of LIMIT_FIELDS) out[f.key] = Number(out[f.key]);
+  return out;
+}
 
 const FIXED_COMPONENTS = [
   { key: 'basic', label: 'Basic' },
@@ -25,6 +52,7 @@ const FIXED_COMPONENTS = [
 // Variable earnings entered per payroll run, and which wage bases they count in.
 const VARIABLE_EARNINGS = [
   { key: 'arrears', label: 'Arrears (Basic/DA)', pf: true, esi: true },
+  { key: 'arrearsOther', label: 'Arrears (allowances)', pf: false, esi: true },
   { key: 'overtime', label: 'Overtime', pf: false, esi: true },
   { key: 'incentive', label: 'Incentive', pf: false, esi: true },
   { key: 'bonus', label: 'Bonus', pf: false, esi: false },
@@ -146,8 +174,46 @@ function annualIncomeTax({ annualGross, regime, deductions }) {
   return r0(tax * 1.04);
 }
 
+function fixedTotal(salary) {
+  return FIXED_COMPONENTS.reduce((s, c) => s + num(salary && salary[c.key]), 0);
+}
 function monthlyFixedGross(emp) {
-  return FIXED_COMPONENTS.reduce((s, c) => s + num(emp.salary && emp.salary[c.key]), 0);
+  return fixedTotal(emp.salary);
+}
+
+// ---- Salary revisions: [{ effectiveFrom: 'YYYY-MM-DD', salary: {basic, ...} }] ----
+function revisionsOf(emp) {
+  return (emp.salaryRevisions || []).filter((r) => r && r.effectiveFrom && r.salary).slice().sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom));
+}
+// The structure in force on a date (the earliest one before the first revision).
+function salaryOn(emp, iso) {
+  const revs = revisionsOf(emp);
+  if (!revs.length) return emp.salary || {};
+  let cur = revs[0];
+  for (const r of revs) if (r.effectiveFrom <= iso) cur = r;
+  return cur.salary;
+}
+/**
+ * Monthly rates for a wage month. A revision taking effect mid-month is
+ * pro-rated by calendar days: e.g. 10 days at the old rate + 20 at the new.
+ */
+function salaryForMonth(emp, month) {
+  const revs = revisionsOf(emp);
+  const start = monthStart(month), end = monthEnd(month);
+  if (!revs.length) return { salary: emp.salary || {}, note: '' };
+  const changes = revs.filter((r) => r.effectiveFrom > start && r.effectiveFrom <= end).map((r) => r.effectiveFrom);
+  if (!changes.length) return { salary: salaryOn(emp, start), note: '' };
+  const dim = daysInMonth(month);
+  const bounds = [start, ...changes];
+  const out = {};
+  bounds.forEach((from, i) => {
+    const to = i + 1 < bounds.length ? bounds[i + 1] : null;
+    const days = to ? dayDiff(from, to) : dayDiff(from, end) + 1;
+    const sal = salaryOn(emp, from);
+    for (const c of FIXED_COMPONENTS) out[c.key] = (out[c.key] || 0) + num(sal[c.key]) * days / dim;
+  });
+  for (const c of FIXED_COMPONENTS) out[c.key] = Math.round(out[c.key] * 100) / 100;
+  return { salary: out, note: `Salary revised w.e.f. ${changes.map((d) => d.split('-').reverse().join('-')).join(', ')} — pro-rated by days.` };
 }
 
 // Proration factor for fixed pay, given paid days.
@@ -167,7 +233,9 @@ function payFactor(basis, paidDays, dim) {
  * @param input   per-run inputs: { lopDays, arrears, overtime, incentive, bonus,
  *                reimbursement, otherDeduction, loanRecovery, tdsOverride }
  */
-function computeEmployeePay(emp, company, month, input = {}) {
+function computeEmployeePay(emp, company, month, input = {}, limits = limitsFor(month)) {
+  const L = limits;
+  const { salary, note: salaryNote } = salaryForMonth(emp, month);
   const dim = daysInMonth(month);
   const onRolls = employedDays(emp, month);
   const lopDays = Math.max(0, Math.min(onRolls, num(input.lopDays)));
@@ -176,7 +244,7 @@ function computeEmployeePay(emp, company, month, input = {}) {
 
   // Earnings
   const earnings = {};
-  for (const c of FIXED_COMPONENTS) earnings[c.key] = r0(num(emp.salary && emp.salary[c.key]) * factor);
+  for (const c of FIXED_COMPONENTS) earnings[c.key] = r0(num(salary[c.key]) * factor);
   for (const v of VARIABLE_EARNINGS) earnings[v.key] = r0(input[v.key]);
   const gross = Object.values(earnings).reduce((s, n) => s + n, 0);
 
@@ -185,12 +253,12 @@ function computeEmployeePay(emp, company, month, input = {}) {
   if (company.pfIncludeAllowances) {
     // Allowances paid universally (excluding HRA) treated as PF wages —
     // Vivekananda Vidyamandir (SC, 2019).
-    pfWages += earnings.conveyance + earnings.medical + earnings.special + earnings.other;
+    pfWages += earnings.conveyance + earnings.medical + earnings.special + earnings.other + earnings.arrearsOther;
   }
   if (company.labourCodeWageRule) {
     // Code on Wages: excluded components above 50% of total remuneration are
     // added back to "wages".
-    const fixedEarned = FIXED_COMPONENTS.reduce((s, c) => s + earnings[c.key], 0) + earnings.arrears;
+    const fixedEarned = FIXED_COMPONENTS.reduce((s, c) => s + earnings[c.key], 0) + earnings.arrears + earnings.arrearsOther;
     const minWages = fixedEarned * 0.5;
     if (pfWages < minWages) pfWages = r0(minWages);
   }
@@ -200,16 +268,16 @@ function computeEmployeePay(emp, company, month, input = {}) {
     const ceilingOn = emp.pfOnActual ? false : company.pfRestrictToCeiling !== false;
     const age = ageOn(emp.dob, monthStart(month));
     pf.wages = pfWages;
-    pf.epfWages = ceilingOn ? Math.min(pfWages, PF_CEILING) : pfWages;
-    pf.edliWages = Math.min(pfWages, PF_CEILING);
-    pf.epsWages = emp.epsEligible === false || (age !== null && age >= 58) ? 0 : Math.min(pfWages, PF_CEILING);
+    pf.epfWages = ceilingOn ? Math.min(pfWages, L.pfCeiling) : pfWages;
+    pf.edliWages = Math.min(pfWages, L.edliCeiling);
+    pf.epsWages = emp.epsEligible === false || (age !== null && age >= 58) ? 0 : Math.min(pfWages, L.epsCeiling);
     pf.employee = r0(pf.epfWages * 0.12);
     pf.vpf = r0(pf.epfWages * num(emp.vpfPercent) / 100);
-    const employerTotal = company.pfEmployerOnCeiling ? r0(Math.min(pf.epfWages, PF_CEILING) * 0.12) : r0(pf.epfWages * 0.12);
+    const employerTotal = company.pfEmployerOnCeiling ? r0(Math.min(pf.epfWages, L.pfCeiling) * 0.12) : r0(pf.epfWages * 0.12);
     pf.eps = r0(pf.epsWages * 0.0833);
     pf.employerEpf = employerTotal - pf.eps;
-    pf.edli = r0(pf.edliWages * EDLI_RATE);
-    pf.adminCharges = r0(pf.epfWages * PF_ADMIN_RATE);
+    pf.edli = r0(pf.edliWages * L.edliRate / 100);
+    pf.adminCharges = r0(pf.epfWages * L.pfAdminRate / 100);
   }
 
   // ---- ESI ----
@@ -217,15 +285,15 @@ function computeEmployeePay(emp, company, month, input = {}) {
     const vdef = VARIABLE_EARNINGS.find((x) => x.key === k);
     return s + (vdef && !vdef.esi ? 0 : v);
   }, 0);
-  const esiCeiling = emp.disabled ? ESI_CEILING_PWD : ESI_CEILING;
+  const esiCeiling = emp.disabled ? L.esiCeilingPwd : L.esiCeiling;
   const esiCovered = !!emp.esiApplicable && paidDays > 0 &&
-    (emp.esiContinueCover || monthlyFixedGross(emp) <= esiCeiling);
+    (emp.esiContinueCover || fixedTotal(salary) <= esiCeiling);
   const esi = { applicable: esiCovered, wages: 0, employee: 0, employer: 0, days: paidDays };
   if (esiCovered) {
     esi.wages = esiWages;
     const avgDaily = paidDays ? esiWages / paidDays : 0;
-    esi.employee = avgDaily <= ESI_EE_EXEMPT_DAILY ? 0 : Math.ceil(esiWages * ESI_EE_RATE);
-    esi.employer = Math.ceil(esiWages * ESI_ER_RATE);
+    esi.employee = avgDaily <= L.esiExemptDaily ? 0 : Math.ceil(esiWages * L.esiEeRate / 100 - 1e-9);
+    esi.employer = Math.ceil(esiWages * L.esiErRate / 100 - 1e-9);
   }
 
   // ---- PT ----
@@ -245,7 +313,7 @@ function computeEmployeePay(emp, company, month, input = {}) {
   // ---- TDS ----
   let tds;
   let tdsEstimate = 0;
-  const annualGross = monthlyFixedGross(emp) * 12;
+  const annualGross = fixedTotal(salary) * 12;
   tdsEstimate = r0(annualIncomeTax({ annualGross, regime: emp.taxRegime || 'new', deductions: emp.taxDeductions }) / 12);
   if (input.tdsOverride !== undefined && input.tdsOverride !== null && input.tdsOverride !== '') tds = r0(input.tdsOverride);
   else tds = paidDays > 0 ? tdsEstimate : 0;
@@ -266,6 +334,7 @@ function computeEmployeePay(emp, company, month, input = {}) {
 
   const warnings = [];
   if (net < 0) warnings.push('Net pay is negative — reduce deductions.');
+  if (salaryNote) warnings.push(salaryNote);
   if (pf.applicable && !/^\d{12}$/.test(emp.uan || '')) warnings.push('UAN missing/invalid — needed for ECR.');
   if (esi.applicable && !/^\d{10}$/.test(emp.esiNumber || '')) warnings.push('ESI IP number missing/invalid.');
   if (tds > 0 && !/^[A-Z]{5}\d{4}[A-Z]$/.test((emp.pan || '').toUpperCase())) warnings.push('PAN missing — TDS applies at 20% (Sec 206AA).');
@@ -277,13 +346,13 @@ function computeEmployeePay(emp, company, month, input = {}) {
 }
 
 // Establishment-level PF challan (A/c 1, 2, 10, 21, 22).
-function pfChallan(rows) {
+function pfChallan(rows, limits = DEFAULT_LIMITS[0]) {
   const pfRows = rows.filter((r) => r.result && r.result.pf.applicable);
   const sum = (f) => pfRows.reduce((s, r) => s + f(r.result.pf), 0);
   const epfWages = sum((p) => p.epfWages);
   const ac1Employee = sum((p) => p.employee + p.vpf);
   const ac1Employer = sum((p) => p.employerEpf);
-  const ac2 = pfRows.length ? Math.max(PF_ADMIN_MIN, r0(epfWages * PF_ADMIN_RATE)) : 0;
+  const ac2 = pfRows.length ? Math.max(Number(limits.pfAdminMin), r0(epfWages * Number(limits.pfAdminRate) / 100)) : 0;
   const ac10 = sum((p) => p.eps);
   const ac21 = sum((p) => p.edli);
   const ac22 = 0; // EDLI admin charges are nil since 2017
@@ -327,7 +396,7 @@ function fullAndFinal({ emp, lastWorkingDay, elBalance, noticeShortfallDays, oth
 }
 
 module.exports = {
-  PF_CEILING, ESI_CEILING, FIXED_COMPONENTS, VARIABLE_EARNINGS, PT_STATES,
+  PF_CEILING, ESI_CEILING, LIMIT_FIELDS, DEFAULT_LIMITS, limitsFor, fixedTotal, revisionsOf, salaryOn, salaryForMonth, FIXED_COMPONENTS, VARIABLE_EARNINGS, PT_STATES,
   daysInMonth, monthStart, monthEnd, ageOn, employedDays, isOnRolls,
   professionalTax, annualIncomeTax, monthlyFixedGross, payFactor,
   computeEmployeePay, pfChallan, esiSummary, fullAndFinal, parseCustomSlabs

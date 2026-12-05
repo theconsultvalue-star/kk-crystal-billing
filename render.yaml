@@ -23,3 +23,5 @@ services:
         sync: false
       - key: SESSION_SECRET
         generateValue: true
+      # Optional, for emailing documents (add in the service's Environment tab):
+      #   BREVO_API_KEY, MAIL_FROM, MAIL_FROM_NAME — see payroll/README.md

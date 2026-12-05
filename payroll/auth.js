@@ -109,6 +109,7 @@ const noteSuccess = (key) => failures.delete(key);
 const publicUser = (u) => u && ({
   id: u.id, username: u.username, name: u.name, role: u.role, email: u.email || '',
   allCompanies: u.role === 'master' || !!u.allCompanies, companyIds: u.companyIds || [], employeeId: u.employeeId || null,
+  canEditSalary: canEditSalary(u),
   active: u.active !== false, mustChangePassword: !!u.mustChangePassword, lastLoginAt: u.lastLoginAt || null, createdAt: u.createdAt
 });
 
@@ -162,10 +163,12 @@ function canAccessCompany(user, companyId) {
 }
 
 const isMaster = (u) => u.role === 'master';
+// Setting and revising salaries: the master, and staff logins given the right.
+function canEditSalary(u) { return u.role === 'master' || (u.role === 'staff' && !!u.canEditSalary); }
 const isStaffOrMaster = (u) => u.role === 'master' || u.role === 'staff';
 
 module.exports = {
   ROLES, COOKIE, MIN_PASSWORD, hashPassword, verifyPassword, checkPasswordStrength,
   issueSession, clearSession, loginBlocked, noteFailure, noteSuccess,
-  publicUser, findByUsername, bootstrapMaster, requireUser, canAccessCompany, isMaster, isStaffOrMaster, getSecret
+  publicUser, findByUsername, bootstrapMaster, requireUser, canAccessCompany, isMaster, canEditSalary, isStaffOrMaster, getSecret
 };

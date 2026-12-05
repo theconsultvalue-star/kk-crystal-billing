@@ -10,6 +10,8 @@ const engine = require('./engine');
 const reports = require('./reports');
 const pdf = require('./pdf');
 const expenses = require('./expenses');
+const SalaryCalc = require('./public/salary.js');
+const docs = require('./docs');
 
 const app = express();
 const PORT = process.env.PORT || process.env.PAYROLL_PORT || 4322;
@@ -47,9 +49,43 @@ const forbidden = (msg = 'You do not have permission to do that.') => new HttpEr
 
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const EMAIL_RE = /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/;
+function cleanEmails(v, what) {
+  const list = String(v || '').split(/[,;\s]+/).map((x) => x.trim()).filter(Boolean);
+  for (const x of list) if (!EMAIL_RE.test(x)) throw bad(`${what}: "${x}" is not an email address.`);
+  return [...new Set(list)].join(', ');
+}
 
 // Health check for the host (no data, no login).
 app.get('/healthz', (req, res) => res.type('text/plain').send('ok'));
+
+// ---- secure download links sent to employees (no login; long random token) ----
+const crypto = require('crypto');
+async function findShare(token) {
+  if (!/^[A-Za-z0-9_-]{40,}$/.test(String(token))) return null;
+  const share = (await store.list('docShares')).find((s) => s.token === token);
+  if (!share || share.revoked || share.expiresAt < store.now()) return null;
+  return share;
+}
+app.get('/d/:token', wrap(async (req, res) => {
+  const share = await findShare(req.params.token);
+  res.set('Cache-Control', 'no-store').set('X-Robots-Tag', 'noindex');
+  if (!share) return res.status(404).type('html').send('<!doctype html><meta name="viewport" content="width=device-width"><p style="font-family:Arial;padding:24px">This link has expired or is not valid. Please ask HR to send it again.</p>');
+  const e = docs.escapeHtml;
+  const items = share.files.map((f) => `<li><a href="/d/${share.token}/${f.fileId}">${e(f.title)}</a> (PDF)</li>`).join('');
+  res.type('html').send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Documents</title></head>
+<body style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;padding:24px;line-height:1.6">
+<h2 style="margin-bottom:4px">${e(share.companyName)}</h2><p style="color:#555;margin-top:0">${e(share.packTitle)} for ${e(share.employeeName)}</p>
+<ul>${items}</ul><p style="color:#777;font-size:13px">This link works until ${e(share.expiresAt.slice(0, 10).split('-').reverse().join('-'))}. Please do not forward it.</p></body></html>`);
+}));
+app.get('/d/:token/:fid', wrap(async (req, res) => {
+  const share = await findShare(req.params.token);
+  const f = share && share.files.find((x) => x.fileId === req.params.fid);
+  if (!f) throw notFound();
+  const file = await store.getFile(f.fileId);
+  if (!file) throw notFound();
+  res.set('Cache-Control', 'no-store').type('application/pdf').set('Content-Disposition', `inline; filename="${f.name}"`).send(file.data);
+}));
 
 // Changes must come from the app itself (blocks cross-site form posts).
 app.use('/api', (req, res, next) => {
@@ -106,6 +142,9 @@ app.get('/api/meta', (req, res) => {
     ptStates: Object.entries(engine.PT_STATES).map(([code, s]) => ({ code, label: s.label })),
     employeeOptions: EMP_OPTIONS,
     letterTypes: Object.entries(pdf.DEFAULT_TEMPLATES).map(([key, t]) => ({ key, title: t.title })),
+    limitFields: engine.LIMIT_FIELDS,
+    defaultSalaryTemplate: SalaryCalc.DEFAULT_TEMPLATE,
+    docPacks: docs.PACKS,
     defaultTemplates: pdf.DEFAULT_TEMPLATES
   });
 });
@@ -145,6 +184,7 @@ function cleanUserInput(body, { creating } = {}) {
   if ('companyIds' in body) u.companyIds = Array.isArray(body.companyIds) ? body.companyIds.map(String) : [];
   if ('active' in body) u.active = !!body.active;
   if ('employeeId' in body) u.employeeId = body.employeeId ? String(body.employeeId) : null;
+  if ('canEditSalary' in body) u.canEditSalary = !!body.canEditSalary;
   return u;
 }
 
@@ -268,6 +308,7 @@ const COMPANY_DEFAULTS = {
   pfIncludeAllowances: false, labourCodeWageRule: false,
   ptState: 'NONE', ptCustomSlabs: '', lwfEmployee: 0, lwfEmployer: 0, lwfMonths: '6,12',
   weeklyOffs: [0], leaveTypes: DEFAULT_LEAVE_TYPES, letterTemplates: {},
+  salaryTemplate: SalaryCalc.DEFAULT_TEMPLATE, ctcIncludesGratuity: false, docCc: '', email: '', phone: '',
   signatory: '', signatoryTitle: 'HR Manager'
 };
 
@@ -285,6 +326,14 @@ function cleanCompany(body) {
   if (c.pfCode) c.pfCode = String(c.pfCode).toUpperCase().replace(/\s/g, '');
   if (c.pan) c.pan = String(c.pan).toUpperCase();
   if (c.tan) c.tan = String(c.tan).toUpperCase();
+  if ('salaryTemplate' in c) {
+    const t = {};
+    for (const k of SalaryCalc.COMPONENTS.map((x) => x.key)) t[k] = String((c.salaryTemplate || {})[k] ?? '0').trim() || '0';
+    const errs = SalaryCalc.validateTemplate(t);
+    if (errs.length) throw bad(`Salary formulas: ${errs.join(' ')}`);
+    c.salaryTemplate = t;
+  }
+  if ('docCc' in c) c.docCc = cleanEmails(c.docCc, 'CC');
   if (c.leaveTypes) {
     if (!Array.isArray(c.leaveTypes)) throw bad('leaveTypes must be a list.');
     c.leaveTypes = c.leaveTypes.filter((t) => t && t.code).map((t) => ({ code: String(t.code).toUpperCase().trim(), name: t.name || t.code, quota: Number(t.quota) || 0, paid: t.paid !== false }));
@@ -315,6 +364,51 @@ app.delete('/api/companies/:id', masterOnly, wrap(async (req, res) => {
     await store.update('users', u.id, (cur) => ({ ...cur, companyIds: cur.companyIds.filter((c) => c !== id) }));
   }
   res.json({ ok: true });
+}));
+
+// ---------------------------------------------------------------- statutory limits
+// One dated table for all companies. Master edits; everyone else can view.
+async function limitsTable() {
+  const row = (await store.list('settings')).find((r) => r.id === 'statutory');
+  return row && Array.isArray(row.rows) && row.rows.length ? row.rows : engine.DEFAULT_LIMITS;
+}
+const limitsForMonth = async (month) => engine.limitsFor(month, await limitsTable());
+
+app.get('/api/statutory', wrap(async (req, res) => {
+  if (req.user.role === 'employee') throw forbidden();
+  const saved = (await store.list('settings')).find((r) => r.id === 'statutory');
+  res.json({ rows: await limitsTable(), customised: !!saved, defaults: engine.DEFAULT_LIMITS, fields: engine.LIMIT_FIELDS });
+}));
+
+app.put('/api/statutory', masterOnly, wrap(async (req, res) => {
+  const rows = (req.body || {}).rows;
+  if (!Array.isArray(rows) || !rows.length) throw bad('Add at least one row.');
+  const seen = new Set();
+  const clean = rows.map((r) => {
+    if (!MONTH_RE.test(r.from || '')) throw bad('Each row needs an "applies from" month.');
+    if (seen.has(r.from)) throw bad(`Two rows start in ${r.from}.`);
+    seen.add(r.from);
+    const out = { from: r.from, note: String(r.note || '').slice(0, 200) };
+    for (const f of engine.LIMIT_FIELDS) {
+      const v = Number(r[f.key]);
+      if (!Number.isFinite(v) || v < 0) throw bad(`${r.from}: ${f.label} must be a number.`);
+      out[f.key] = v;
+    }
+    if (out.esiEeRate > 10 || out.esiErRate > 20 || out.edliRate > 5 || out.pfAdminRate > 5) throw bad(`${r.from}: a rate looks wrong — rates are in percent.`);
+    return out;
+  }).sort((a, b) => a.from.localeCompare(b.from));
+  await store.transform('settings', (recs) => {
+    const i = recs.findIndex((x) => x.id === 'statutory');
+    const rec = { id: 'statutory', rows: clean, updatedAt: store.now(), updatedBy: req.user.name };
+    if (i === -1) recs.push(rec); else recs[i] = rec;
+  });
+  audit(req, 'updated statutory limits');
+  res.json({ rows: clean, customised: true });
+}));
+
+app.delete('/api/statutory', masterOnly, wrap(async (req, res) => {
+  await store.removeWhere('settings', (r) => r.id === 'statutory');
+  res.json({ rows: engine.DEFAULT_LIMITS, customised: false });
 }));
 
 // All /api/c/:cid/* routes are scoped to one company the user may access.
@@ -400,17 +494,16 @@ function cleanEmployee(body) {
     if (k in e && !e[k]) e[k] = '';
   }
   for (const k of EMP_BOOL) if (k in e) e[k] = e[k] === true || e[k] === 'true' || /^(y|yes|1)$/i.test(String(e[k]));
-  if (e.salary) {
-    const s = {};
-    for (const c of engine.FIXED_COMPONENTS) s[c.key] = Math.max(0, Number(e.salary[c.key]) || 0);
-    e.salary = s;
-  }
+  // Salary is set only through the salary setup (with an effective date).
+  for (const k of ['salary', 'salaryRevisions', 'salarySetup', 'ctcAnnual']) delete e[k];
+  if ('email' in e) e.email = String(e.email || '').trim();
+  if (e.email && !EMAIL_RE.test(e.email)) throw bad('Employee email address looks wrong.');
   if (e.leaveOpening) {
     const lo = {};
     for (const [k, v] of Object.entries(e.leaveOpening)) lo[k] = Number(v) || 0;
     e.leaveOpening = lo;
   }
-  for (const k of ['vpfPercent', 'taxDeductions', 'ctcAnnual', 'reimbursementLimit']) if (k in e) e[k] = Number(e[k]) || 0;
+  for (const k of ['vpfPercent', 'taxDeductions', 'reimbursementLimit']) if (k in e) e[k] = Number(e[k]) || 0;
   for (const k of ['fatherName', 'motherName', 'spouseName']) if (k in e) e[k] = String(e[k] ?? '').trim();
   if ('category' in e) e.category = CATEGORY_ALIASES[String(e.category || '').trim().toLowerCase()] || pickOption(EMP_OPTIONS.category, e.category);
   for (const k of ['maritalStatus', 'religion']) if (k in e) e[k] = pickOption(EMP_OPTIONS[k], e[k]);
@@ -433,13 +526,129 @@ async function validateEmployee(companyId, e, selfId) {
 const EMP_DEFAULTS = { pfApplicable: true, esiApplicable: true, ptApplicable: true, lwfApplicable: true, epsEligible: true, taxRegime: 'new', gender: 'M', salary: {}, leaveOpening: {} };
 
 scoped.get('/employees', wrap(async (req, res) => {
-  res.json(await store.list('employees', (e) => e.companyId === req.company.id));
+  res.json((await store.list('employees', (e) => e.companyId === req.company.id)).map(applyCurrentSalary));
 }));
 
 scoped.post('/employees', wrap(async (req, res) => {
   const e = { ...EMP_DEFAULTS, ...cleanEmployee(req.body || {}), companyId: req.company.id };
   await validateEmployee(req.company.id, e);
+  const setup = (req.body || {}).salarySetup;
+  if (setup && (Number(setup.total) || setup.mode === 'manual')) {
+    if (!auth.canEditSalary(req.user)) throw forbidden('Your login cannot set salaries. Save the employee without salary; someone with salary rights will set it.');
+    const rev = await buildRevision(req, e, { ...setup, effectiveFrom: e.doj, note: 'Salary at joining' });
+    e.salaryRevisions = [rev];
+    applyCurrentSalary(e);
+  }
   res.json(await store.insert('employees', e));
+}));
+
+// ---------------------------------------------------------------- salary setup & revisions
+const today = () => new Date().toISOString().slice(0, 10);
+async function salaryOpts(company, emp, effectiveFrom) {
+  const L = await limitsForMonth((effectiveFrom || today()).slice(0, 7));
+  return {
+    pfCeiling: company.pfRestrictToCeiling === false ? Infinity : L.pfCeiling, esiCeiling: L.esiCeiling, esiErRate: L.esiErRate,
+    pfApplicable: emp.pfApplicable !== false, esiApplicable: emp.esiApplicable !== false, pfOnActual: !!emp.pfOnActual,
+    ctcIncludesGratuity: !!company.ctcIncludesGratuity
+  };
+}
+
+// Build a revision from { total, totalType, mode, formulas, salary, effectiveFrom, note }.
+async function buildRevision(req, emp, body) {
+  const effectiveFrom = String(body.effectiveFrom || '');
+  if (!DATE_RE.test(effectiveFrom)) throw bad('Choose the date the salary takes effect from.');
+  const mode = body.mode === 'manual' ? 'manual' : 'formula';
+  const totalType = body.totalType === 'ctc' ? 'ctc' : 'gross';
+  const template = { ...SalaryCalc.DEFAULT_TEMPLATE, ...(req.company.salaryTemplate || {}) };
+  const formulas = {};
+  for (const c of SalaryCalc.COMPONENTS) formulas[c.key] = String((body.formulas || {})[c.key] ?? template[c.key]).trim() || '0';
+  let salary, gross, ctcAnnual;
+  const opts = await salaryOpts(req.company, emp, effectiveFrom);
+  if (mode === 'manual') {
+    salary = {};
+    for (const c of SalaryCalc.COMPONENTS) salary[c.key] = Math.max(0, Math.round(Number((body.salary || {})[c.key]) || 0));
+    gross = engine.fixedTotal(salary);
+    if (!gross) throw bad('Enter the salary components.');
+    ctcAnnual = SalaryCalc.compute({ total: gross, formulas: { ...Object.fromEntries(SalaryCalc.COMPONENTS.map((c) => [c.key, String(salary[c.key])])) }, opts }).ctcAnnual;
+  } else {
+    const total = Number(body.total) || 0;
+    if (total <= 0) throw bad(totalType === 'ctc' ? 'Enter the annual CTC.' : 'Enter the monthly gross salary.');
+    const r = SalaryCalc.compute({ total, totalType, formulas, opts });
+    if (r.errors.length) throw bad(r.errors.join(' '));
+    salary = r.salary; gross = r.gross; ctcAnnual = r.ctcAnnual;
+  }
+  const differsFromTemplate = SalaryCalc.COMPONENTS.some((c) => formulas[c.key] !== template[c.key]);
+  return {
+    id: store.newId(), effectiveFrom, mode, totalType, total: mode === 'manual' ? gross : Number(body.total),
+    formulas: mode === 'formula' && differsFromTemplate ? formulas : null,
+    salary, gross, ctcAnnual, note: String(body.note || '').slice(0, 300),
+    by: req.user.name, at: store.now()
+  };
+}
+
+// emp.salary / ctcAnnual always mirror the structure in force today.
+function applyCurrentSalary(emp) {
+  const revs = engine.revisionsOf(emp);
+  if (!revs.length) return emp;
+  let cur = revs[0];
+  for (const r of revs) if (r.effectiveFrom <= today()) cur = r;
+  emp.salary = cur.salary;
+  emp.ctcAnnual = cur.ctcAnnual || 0;
+  emp.salaryGross = cur.gross;
+  return emp;
+}
+
+scoped.get('/employees/:id/salary', wrap(async (req, res) => {
+  const emp = await store.get('employees', req.params.id);
+  if (!emp || emp.companyId !== req.company.id) throw notFound();
+  let revisions = engine.revisionsOf(emp);
+  if (!revisions.length && engine.fixedTotal(emp.salary)) {
+    revisions = [{ id: 'legacy', effectiveFrom: emp.doj || '', mode: 'manual', salary: emp.salary, gross: engine.fixedTotal(emp.salary), ctcAnnual: emp.ctcAnnual || 0, note: 'Salary entered before revisions were tracked', by: '', at: emp.updatedAt }];
+  }
+  res.json({
+    revisions: revisions.slice().reverse(), current: emp.salary || {}, canEdit: auth.canEditSalary(req.user),
+    template: { ...SalaryCalc.DEFAULT_TEMPLATE, ...(req.company.salaryTemplate || {}) },
+    opts: await salaryOpts(req.company, emp)
+  });
+}));
+
+scoped.post('/employees/:id/salary-revisions', wrap(async (req, res) => {
+  if (!auth.canEditSalary(req.user)) throw forbidden('Only logins with salary rights can set or revise salaries.');
+  const emp = await store.get('employees', req.params.id);
+  if (!emp || emp.companyId !== req.company.id) throw notFound();
+  const rev = await buildRevision(req, emp, req.body || {});
+  if (emp.doj && rev.effectiveFrom < emp.doj) throw bad('The effective date cannot be before the date of joining.');
+  const saved = await store.update('employees', emp.id, (cur) => {
+    let revs = engine.revisionsOf(cur);
+    // First tracked revision: keep the salary entered earlier as the starting point.
+    if (!revs.length && engine.fixedTotal(cur.salary) && rev.effectiveFrom > (cur.doj || '')) {
+      revs = [{ id: store.newId(), effectiveFrom: cur.doj || '2000-01-01', mode: 'manual', salary: cur.salary, gross: engine.fixedTotal(cur.salary), ctcAnnual: cur.ctcAnnual || 0, note: 'Salary before first revision', by: req.user.name, at: store.now() }];
+    }
+    revs = revs.filter((r) => r.effectiveFrom !== rev.effectiveFrom).concat(rev).sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom));
+    return applyCurrentSalary({ ...cur, salaryRevisions: revs });
+  });
+  audit(req, `salary for ${emp.name} (${emp.code}) set to ₹${rev.gross}/month w.e.f. ${rev.effectiveFrom}`);
+  res.json(saved);
+}));
+
+scoped.delete('/employees/:id/salary-revisions/:rid', wrap(async (req, res) => {
+  if (!auth.canEditSalary(req.user)) throw forbidden('Only logins with salary rights can set or revise salaries.');
+  const emp = await store.get('employees', req.params.id);
+  if (!emp || emp.companyId !== req.company.id) throw notFound();
+  const revs = engine.revisionsOf(emp);
+  if (!revs.some((r) => r.id === req.params.rid)) throw notFound();
+  if (revs.length === 1) throw bad('This is the only salary record — enter a new one instead of deleting it.');
+  const saved = await store.update('employees', emp.id, (cur) => applyCurrentSalary({ ...cur, salaryRevisions: revs.filter((r) => r.id !== req.params.rid) }));
+  audit(req, `deleted a salary revision of ${emp.name} (${emp.code})`);
+  res.json(saved);
+}));
+
+// Try a structure without saving (anyone who can see salaries).
+scoped.post('/salary/preview', wrap(async (req, res) => {
+  const b = req.body || {};
+  const emp = b.employeeId ? await store.get('employees', b.employeeId) : {};
+  const template = { ...SalaryCalc.DEFAULT_TEMPLATE, ...(req.company.salaryTemplate || {}), ...(b.formulas || {}) };
+  res.json(SalaryCalc.compute({ total: b.total, totalType: b.totalType, formulas: template, opts: await salaryOpts(req.company, emp || {}, b.effectiveFrom) }));
 }));
 
 scoped.put('/employees/:id', wrap(async (req, res) => {
@@ -542,7 +751,7 @@ scoped.post('/employees/import', wrap(async (req, res) => {
       for (const c of IMPORT_COLUMNS) {
         const v = get(c);
         if (v === undefined) continue;
-        if (engine.FIXED_COMPONENTS.some((f) => f.key === c)) raw.salary[c] = v;
+        if (engine.FIXED_COMPONENTS.some((f) => f.key === c)) { if (v !== '') raw.salary[c] = v; }
         else raw[c] = IMPORT_DATES.includes(c) ? normDate(v) : v;
       }
       const nominee = { name: raw.nomineeName, relationship: raw.nomineeRelation, dob: raw.nomineeDob, sharePercent: raw.nomineeShare === undefined || raw.nomineeShare === '' ? (raw.nomineeName ? 100 : 0) : raw.nomineeShare };
@@ -550,8 +759,16 @@ scoped.post('/employees/import', wrap(async (req, res) => {
       if (nominee.name) raw.nominees = [nominee];
       if (raw.gender) raw.gender = /^f/i.test(raw.gender) ? 'F' : /^o/i.test(raw.gender) ? 'O' : 'M';
       for (const k of ['pfApplicable', 'esiApplicable', 'ptApplicable']) if (raw[k] === '') delete raw[k];
+      const salaryIn = raw.salary;
       const e = { ...EMP_DEFAULTS, ...cleanEmployee(raw), companyId: req.company.id };
       if (!e.code || !e.name || !e.doj) throw new Error('code, name and doj are required');
+      if (Object.values(salaryIn).some((v) => Number(v))) {
+        if (!auth.canEditSalary(req.user)) throw new Error('salary columns need a login with salary rights — remove them or ask the master');
+        const sal = {};
+        for (const c of engine.FIXED_COMPONENTS) sal[c.key] = Math.max(0, Math.round(Number(salaryIn[c.key]) || 0));
+        e.salaryRevisions = [{ id: store.newId(), effectiveFrom: e.doj, mode: 'manual', salary: sal, gross: engine.fixedTotal(sal), ctcAnnual: 0, note: 'Imported', by: req.user.name, at: store.now() }];
+        applyCurrentSalary(e);
+      }
       if (e.pfJoinDate && e.pfJoinDate < e.doj) throw new Error('pfJoinDate is before doj');
       if (e.esiJoinDate && e.esiJoinDate < e.doj) throw new Error('esiJoinDate is before doj');
       if (seen.has(e.code.toLowerCase())) throw new Error(`duplicate code ${e.code}`);
@@ -1001,6 +1218,9 @@ async function recomputeRun(run, company) {
   const unpaid = new Set(leaveTypesOf(company).filter((t) => !t.paid).map((t) => t.code));
   const from = engine.monthStart(run.month), to = engine.monthEnd(run.month);
   const prevRows = new Map((run.rows || []).map((r) => [r.employeeId, r]));
+  const limits = await limitsForMonth(run.month);
+  const finalized = (await store.list('runs', (r) => r.companyId === company.id && r.status === 'finalized' && r.id !== run.id))
+    .sort((a, b) => a.month.localeCompare(b.month));
 
   const rows = employees
     .sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }))
@@ -1020,9 +1240,49 @@ async function recomputeRun(run, company) {
       const myClaims = claims.filter((c) => c.employeeId === emp.id);
       const claimIds = input.reimbManual ? [] : myClaims.map((c) => c.id);
       if (!input.reimbManual) input.reimbursement = Math.round(myClaims.reduce((s, c) => s + Number(c.amount || 0), 0));
-      return { employeeId: emp.id, input, emp, claimIds, result: engine.computeEmployeePay(emp, company, run.month, input) };
+      // Back-dated salary revisions: pay the difference for months already paid.
+      const arrearsDetail = salaryArrears(emp, company, run.month, finalized);
+      if (!input.arrearsManual) {
+        if (arrearsDetail.length) {
+          input.arrears = arrearsDetail.reduce((s, d) => s + d.basicDa, 0);
+          input.arrearsOther = arrearsDetail.reduce((s, d) => s + d.other, 0);
+          input.arrearsAuto = true;
+        } else if (input.arrearsAuto) { input.arrears = 0; input.arrearsOther = 0; delete input.arrearsAuto; }
+      }
+      return { employeeId: emp.id, input, emp, claimIds, arrearsDetail, result: engine.computeEmployeePay(emp, company, run.month, input, limits) };
     });
-  return { ...run, rows, totals: sumTotals(rows), challan: engine.pfChallan(rows), esiSummary: engine.esiSummary(rows) };
+  return { ...run, rows, limits, totals: sumTotals(rows), challan: engine.pfChallan(rows, limits), esiSummary: engine.esiSummary(rows) };
+}
+
+/**
+ * Arrears for an employee whose salary was revised with an earlier effective
+ * date: for each finalized month since the revision, the fixed pay now due
+ * (same paid days) minus what was paid then and any arrears paid since.
+ * Returns [{ month, basicDa, other }] with amounts > 0.
+ */
+function salaryArrears(emp, company, month, finalizedRuns) {
+  const revs = engine.revisionsOf(emp);
+  if (revs.length < 2) return [];
+  const since = revs[1].effectiveFrom.slice(0, 7);
+  const out = [];
+  for (const F of finalizedRuns) {
+    if (F.month < since || F.month >= month) continue;
+    const old = F.rows.find((r) => r.employeeId === emp.id);
+    if (!old) continue;
+    const fresh = engine.computeEmployeePay(emp, company, F.month, { lopDays: old.result.lopDays }).earnings;
+    const was = old.result.earnings;
+    const bd = (x) => (x.basic || 0) + (x.da || 0);
+    const oth = (x) => (x.hra || 0) + (x.conveyance || 0) + (x.medical || 0) + (x.special || 0) + (x.other || 0);
+    let basicDa = bd(fresh) - bd(was), other = oth(fresh) - oth(was);
+    // Less arrears for that month already paid in later payrolls.
+    for (const G of finalizedRuns) {
+      if (G.month <= F.month) continue;
+      const row = G.rows.find((r) => r.employeeId === emp.id);
+      for (const d of (row && row.arrearsDetail) || []) if (d.month === F.month) { basicDa -= d.basicDa; other -= d.other; }
+    }
+    if (basicDa > 0 || other > 0) out.push({ month: F.month, basicDa: Math.max(0, basicDa), other: Math.max(0, other) });
+  }
+  return out;
 }
 
 async function loadRun(req) {
@@ -1052,7 +1312,7 @@ scoped.get('/runs/:rid', wrap(async (req, res) => {
   res.json(run);
 }));
 
-const INPUT_KEYS = ['lopDays', 'overtime', 'incentive', 'bonus', 'arrears', 'reimbursement', 'otherDeduction', 'loanRecovery', 'tdsOverride'];
+const INPUT_KEYS = ['lopDays', 'overtime', 'incentive', 'bonus', 'arrears', 'arrearsOther', 'reimbursement', 'otherDeduction', 'loanRecovery', 'tdsOverride'];
 
 scoped.put('/runs/:rid', wrap(async (req, res) => {
   const run = await loadRun(req);
@@ -1069,8 +1329,9 @@ scoped.put('/runs/:rid', wrap(async (req, res) => {
       if (k === 'lopDays') input.lopManual = true;
       if (k === 'loanRecovery') input.loanManual = true;
       if (k === 'reimbursement') input.reimbManual = true;
+      if (k === 'arrears' || k === 'arrearsOther') input.arrearsManual = true;
     }
-    if (u.resetAuto) { delete input.lopManual; delete input.loanManual; delete input.reimbManual; }
+    if (u.resetAuto) { delete input.lopManual; delete input.loanManual; delete input.reimbManual; delete input.arrearsManual; }
     return { ...r, input };
   });
   res.json(await store.update('runs', run.id, await recomputeRun({ ...run, rows }, req.company)));
@@ -1159,7 +1420,7 @@ scoped.get('/letters/:type/:eid.pdf', wrap(async (req, res) => {
   const emp = await store.get('employees', req.params.eid);
   if (!emp || emp.companyId !== req.company.id) throw notFound();
   if (!pdf.DEFAULT_TEMPLATES[req.params.type]) throw notFound('Unknown letter');
-  const buf = await pdf.letterPdf(req.company, emp, req.params.type);
+  const buf = await pdf.letterPdf(req.company, applyCurrentSalary(emp), req.params.type);
   res.type('application/pdf').set('Content-Disposition', `inline; filename="${req.params.type}_${emp.code}.pdf"`).send(buf);
 }));
 
@@ -1176,6 +1437,7 @@ async function computeFnf(req) {
   }
   const loans = await store.list('loans', (l) => l.employeeId === emp.id);
   const loanOutstanding = loans.reduce((s, l) => s + Math.max(0, l.amount - loanRecovered(l)), 0);
+  emp.salary = engine.salaryOn(applyCurrentSalary(emp), lwd);
   const result = engine.fullAndFinal({ emp, lastWorkingDay: lwd, elBalance, noticeShortfallDays: q.noticeShortfallDays, otherPayable: q.otherPayable, otherRecoverable: q.otherRecoverable, loanOutstanding });
   return { emp, lwd, result: { ...result, elBalance: Number(elBalance) } };
 }
@@ -1185,6 +1447,90 @@ scoped.get('/fnf/:eid.pdf', wrap(async (req, res) => {
   res.type('application/pdf').set('Content-Disposition', `inline; filename="FnF_${emp.code}.pdf"`).send(await pdf.fnfPdf(req.company, emp, result, lwd));
 }));
 scoped.get('/fnf/:eid', wrap(async (req, res) => { const { result } = await computeFnf(req); res.json(result); }));
+
+// ---------------------------------------------------------------- joining / exit documents
+function docTitle(company, key) {
+  if (docs.DOC_TITLES[key]) return docs.DOC_TITLES[key];
+  const t = (company.letterTemplates && company.letterTemplates[key]) || pdf.DEFAULT_TEMPLATES[key];
+  return t ? t.title : key;
+}
+
+scoped.get('/employees/:eid/documents', wrap(async (req, res) => {
+  const emp = await store.get('employees', req.params.eid);
+  if (!emp || emp.companyId !== req.company.id) throw notFound();
+  const company = req.company;
+  const packs = Object.fromEntries(Object.entries(docs.PACKS).map(([k, p]) => [k, { ...p, docs: p.docs.map((d) => ({ key: d, title: docTitle(company, d) })) }]));
+  const subject = (pack) => `${company.name}: ${pack === 'exit' ? 'Exit documents' : 'Welcome — your joining documents'} (${emp.name})`;
+  const message = (pack) => (pack === 'exit'
+    ? `Dear ${emp.name},\n\nPlease find your exit documents from ${company.name} attached: relieving letter, experience certificate, exit undertaking and full & final settlement statement.\n\nPlease sign and return the exit undertaking.\n\nWe wish you all the best.\n\nRegards,\n${company.signatory || 'HR'}\n${company.name}`
+    : `Dear ${emp.name},\n\nWelcome to ${company.name}! Please find your offer letter, appointment letter and non-disclosure agreement attached.\n\nPlease read them, sign where indicated and return a signed copy to HR.\n\nRegards,\n${company.signatory || 'HR'}\n${company.name}`);
+  res.json({
+    packs, emailConfigured: docs.emailConfigured(),
+    to: emp.email || '', whatsapp: emp.phone || '', cc: company.docCc || '',
+    subjects: { joining: subject('joining'), exit: subject('exit') },
+    messages: { joining: message('joining'), exit: message('exit') },
+    log: (emp.documentLog || []).slice().reverse()
+  });
+}));
+
+scoped.post('/employees/:eid/documents/send', wrap(async (req, res) => {
+  const b = req.body || {};
+  const emp0 = await store.get('employees', req.params.eid);
+  if (!emp0 || emp0.companyId !== req.company.id) throw notFound();
+  const emp = applyCurrentSalary(emp0);
+  const pack = docs.PACKS[b.pack];
+  if (!pack) throw bad('Choose joining or exit documents.');
+  const keys = (Array.isArray(b.docs) ? b.docs : pack.docs).filter((k) => pack.docs.includes(k));
+  if (!keys.length) throw bad('Choose at least one document.');
+  const to = String(b.to || '').trim();
+  if (to && !EMAIL_RE.test(to)) throw bad('The employee email address looks wrong.');
+  const cc = cleanEmails(b.cc, 'CC');
+  if (b.whatsapp && !docs.waNumber(b.whatsapp)) throw bad('The WhatsApp number looks wrong — use a 10-digit mobile number.');
+  if (b.pack === 'exit' && !emp.exitDate && keys.some((k) => k !== 'fnf')) throw bad('Set the employee\'s exit date first (Employees → open employee).');
+
+  // Build the PDFs once and keep them, so the link always shows what was sent.
+  const files = [];
+  for (const key of keys) {
+    let buffer;
+    if (key === 'fnf') {
+      const r = await computeFnf({ ...req, params: { ...req.params }, query: {}, body: b.fnf || {} });
+      buffer = await pdf.fnfPdf(req.company, r.emp, r.result, r.lwd);
+    } else buffer = await pdf.letterPdf(req.company, emp, key);
+    const title = docTitle(req.company, key);
+    const name = `${title.replace(/[^A-Za-z0-9]+/g, '_').replace(/^_|_$/g, '')}_${emp.code}.pdf`;
+    files.push({ key, title, name, buffer, fileId: await store.putFile('application/pdf', buffer) });
+  }
+  const token = crypto.randomBytes(32).toString('base64url');
+  const expiresAt = new Date(Date.now() + 30 * 86400e3).toISOString();
+  await store.insert('docShares', {
+    token, companyId: req.company.id, companyName: req.company.name, employeeId: emp.id, employeeName: emp.name,
+    pack: b.pack, packTitle: pack.title, files: files.map(({ buffer, ...f }) => f), expiresAt, createdBy: req.user.name
+  });
+  const origin = process.env.PUBLIC_URL ? process.env.PUBLIC_URL.replace(/\/$/, '') : `${req.protocol}://${req.get('host')}`;
+  const link = `${origin}/d/${token}`;
+  const subject = String(b.subject || `${req.company.name}: ${pack.title} (${emp.name})`).slice(0, 200);
+  const message = String(b.message || '').slice(0, 5000);
+  const text = `${message}\n\nDownload the documents (link valid for 30 days):\n${link}`;
+
+  let emailSent = false, emailError = '';
+  if (to && b.sendEmail !== false && docs.emailConfigured()) {
+    try {
+      await docs.sendEmail({ to, toName: emp.name, cc, replyTo: req.company.email || undefined, subject, text: message, attachments: files });
+      emailSent = true;
+    } catch (err) { emailError = err.message; }
+  }
+  const entry = {
+    at: store.now(), pack: b.pack, docs: files.map((f) => f.title), to, cc, whatsapp: b.whatsapp ? docs.waNumber(b.whatsapp) : '',
+    emailSent, by: req.user.name, link
+  };
+  await store.update('employees', emp.id, (cur) => ({ ...cur, documentLog: [...(cur.documentLog || []), entry].slice(-50) }));
+  audit(req, `${pack.title.toLowerCase()} for ${emp.name} (${emp.code})${emailSent ? ` emailed to ${to}${cc ? ` cc ${cc}` : ''}` : ''}`);
+  res.json({
+    link, emailSent, emailError, emailConfigured: docs.emailConfigured(),
+    mailtoUrl: to && !emailSent ? docs.mailtoUrl({ to, cc, subject, text }) : '',
+    waUrl: b.whatsapp ? docs.waUrl(b.whatsapp, `${message.split('\n\nRegards')[0]}\n\nYour documents: ${link}`) : ''
+  });
+}));
 
 // ---------------------------------------------------------------- dashboard
 scoped.get('/dashboard', wrap(async (req, res) => {

@@ -191,6 +191,92 @@ test('reimbursement claims: employee login, OCR suggestion, approval learning, p
   assert.equal((await emp('GET', `${C}/my/claims`)).data[0].status, 'approved');
 });
 
+test('salary rights, formula setup, back-dated revision arrears and statutory limits', async () => {
+  const C = `/api/c/${ids.c2}`;
+  const setup = { mode: 'formula', totalType: 'gross', total: 30000 };
+  // Staff without salary rights can add the employee but not set salary.
+  assert.equal((await staff('POST', `${C}/employees`, { code: 'S1', name: 'Meera', doj: '2026-08-01', salarySetup: setup })).status, 403);
+  const users = (await master('GET', '/api/users')).data;
+  const neha = users.find((u) => u.username === 'neha');
+  assert.equal((await master('PUT', `/api/users/${neha.id}`, { canEditSalary: true })).status, 200);
+  assert.equal((await staff('GET', '/api/me')).data.canEditSalary, true);
+  const emp = await staff('POST', `${C}/employees`, { code: 'S1', name: 'Meera', doj: '2026-08-01', email: 'meera@example.com', phone: '98765 43210', salarySetup: setup });
+  assert.equal(emp.status, 200);
+  assert.deepEqual({ b: emp.data.salary.basic, h: emp.data.salary.hra, s: emp.data.salary.special }, { b: 15000, h: 6000, s: 9000 });
+  const eid = emp.data.id;
+  // Editing the employee never changes salary directly.
+  await staff('PUT', `${C}/employees/${eid}`, { salary: { basic: 1 }, designation: 'Analyst' });
+  assert.equal((await staff('GET', `${C}/employees`)).data.find((e) => e.id === eid).salary.basic, 15000);
+  // Bad formulas are refused.
+  assert.equal((await staff('POST', `${C}/employees/${eid}/salary-revisions`, { effectiveFrom: '2026-09-01', total: 36000, formulas: { basic: 'HRA * 2' } })).status, 400);
+
+  for (const m of ['2026-09', '2026-10']) {
+    const r = await staff('POST', `${C}/runs`, { month: m });
+    assert.equal(r.status, 200);
+    assert.equal((await staff('POST', `${C}/runs/${r.data.id}/finalize`)).status, 200);
+  }
+  // Increment decided later, effective from September: arrears for Sep + Oct.
+  const rev = await staff('POST', `${C}/employees/${eid}/salary-revisions`, { effectiveFrom: '2026-09-01', mode: 'formula', totalType: 'gross', total: 36000, note: 'Increment' });
+  assert.equal(rev.status, 200);
+  assert.equal(rev.data.salary.basic, 18000);
+  assert.equal(rev.data.salaryRevisions.length, 2);
+  const nov = (await staff('POST', `${C}/runs`, { month: '2026-11' })).data;
+  const row = nov.rows.find((r) => r.employeeId === eid);
+  assert.equal(row.input.arrears, 6000);      // (18000 - 15000) x 2 months
+  assert.equal(row.input.arrearsOther, 6000); // HRA + special difference x 2
+  assert.equal(row.result.pf.epfWages, 24000); // ₹25,000 ceiling from Oct 2026
+  assert.equal(row.result.pf.employee, 2880);
+  assert.equal((await staff('POST', `${C}/runs/${nov.id}/finalize`)).status, 200);
+  const dec = (await staff('POST', `${C}/runs`, { month: '2026-12' })).data;
+  assert.equal(dec.rows.find((r) => r.employeeId === eid).input.arrears || 0, 0); // already paid
+  // The salary sheet is view-only for clients.
+  assert.equal((await cust('POST', `/api/c/${ids.c1}/employees/${ids.e1}/salary-revisions`, { effectiveFrom: '2026-12-01', total: 50000 })).status, 403);
+  assert.equal((await cust('GET', `/api/c/${ids.c1}/employees/${ids.e1}/salary`)).data.canEdit, false);
+
+  // Statutory limits: everyone can read, only master can change.
+  const lim = (await staff('GET', '/api/statutory')).data;
+  assert.equal(lim.rows.find((r) => r.from === '2026-10').pfCeiling, 25000);
+  assert.equal((await staff('PUT', '/api/statutory', { rows: lim.rows })).status, 403);
+  const rows = [...lim.rows, { ...lim.rows[1], from: '2027-01', pfCeiling: 30000, note: 'test' }];
+  assert.equal((await master('PUT', '/api/statutory', { rows })).status, 200);
+  const jan = (await staff('POST', `${C}/runs`, { month: '2027-01' })).data;
+  assert.equal(jan.limits.pfCeiling, 30000);
+  assert.equal((await master('DELETE', '/api/statutory')).status, 200);
+  ids.meera = eid;
+});
+
+test('joining and exit documents: secure link, email fallback, WhatsApp', async () => {
+  const C = `/api/c/${ids.c2}`;
+  assert.equal((await master('PUT', `/api/companies/${ids.c2}`, { docCc: 'hr@example.com, boss@example.com' })).status, 200);
+  assert.equal((await master('PUT', `/api/companies/${ids.c2}`, { docCc: 'not-an-email' })).status, 400);
+  const info = (await staff('GET', `${C}/employees/${ids.meera}/documents`)).data;
+  assert.equal(info.cc, 'hr@example.com, boss@example.com');
+  assert.deepEqual(info.packs.joining.docs.map((d) => d.key), ['offer', 'appointment', 'nda']);
+  assert.equal(info.emailConfigured, false);
+  const sent = await staff('POST', `${C}/employees/${ids.meera}/documents/send`, { pack: 'joining', to: info.to, cc: info.cc, whatsapp: info.whatsapp, subject: info.subjects.joining, message: info.messages.joining });
+  assert.equal(sent.status, 200);
+  assert.equal(sent.data.emailSent, false);
+  assert.match(sent.data.mailtoUrl, /^mailto:meera%40example\.com\?cc=hr%40example\.com/);
+  assert.match(sent.data.waUrl, /^https:\/\/wa\.me\/919876543210\?text=/);
+  // The link works without logging in and lists the PDFs.
+  const page = await fetch(sent.data.link);
+  assert.equal(page.status, 200);
+  const html = await page.text();
+  assert.match(html, /Non-Disclosure/);
+  const pdfUrl = html.match(/href="(\/d\/[^"]+\/[^"]+)"/)[1];
+  const file = await fetch(base + pdfUrl);
+  assert.equal(file.headers.get('content-type'), 'application/pdf');
+  assert.equal((await fetch(`${base}/d/${'x'.repeat(43)}`)).status, 404);
+  // Exit pack needs an exit date; clients can't send.
+  assert.equal((await staff('POST', `${C}/employees/${ids.meera}/documents/send`, { pack: 'exit', to: info.to })).status, 400);
+  await staff('PUT', `${C}/employees/${ids.meera}`, { exitDate: '2026-12-31' });
+  const exit = await staff('POST', `${C}/employees/${ids.meera}/documents/send`, { pack: 'exit', to: info.to, fnf: { otherPayable: 36000 } });
+  assert.equal(exit.status, 200);
+  assert.equal((await cust('POST', `/api/c/${ids.c1}/employees/${ids.e1}/documents/send`, { pack: 'joining' })).status, 403);
+  const log = (await staff('GET', `${C}/employees/${ids.meera}/documents`)).data.log;
+  assert.equal(log.length, 2);
+});
+
 test('only master manages users, companies and backups', async () => {
   assert.equal((await staff('GET', '/api/users')).status, 403);
   assert.equal((await staff('POST', '/api/companies', { name: 'Nope' })).status, 403);

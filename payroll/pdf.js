@@ -234,6 +234,67 @@ For {{companyName}}
 
 {{signatory}}
 {{signatoryTitle}}`
+  },
+  nda: {
+    title: 'Non-Disclosure and Confidentiality Agreement',
+    body: `Date: {{today}}
+
+This Non-Disclosure and Confidentiality Agreement is made between {{companyName}}, {{companyAddress}} (the "Company"), and {{name}}, Employee Code {{code}}, {{address}} (the "Employee"), who joins as {{designation}} with effect from {{doj}}.
+
+1. Confidential Information means all non-public information the Employee receives or creates in the course of employment, including business plans, client and vendor details, pricing, financial data, employee and payroll data, software, designs, processes and trade secrets, in any form.
+
+2. The Employee shall keep Confidential Information strictly confidential, use it only to perform their duties for the Company, and not disclose it to anyone outside the Company without written permission.
+
+3. The Employee shall not copy, remove or transfer Company information to personal devices, personal email or cloud accounts, except as their duties require and as Company policy allows.
+
+4. All work products, documents and intellectual property created by the Employee in the course of employment belong to the Company.
+
+5. Personal data of clients, colleagues and others shall be handled only as permitted by Company policy and applicable law, including the Digital Personal Data Protection Act, 2023.
+
+6. On leaving the Company, or whenever asked, the Employee shall return or destroy all Confidential Information and Company property in their possession.
+
+7. These obligations continue during employment and after it ends, for as long as the information remains confidential.
+
+8. A breach of this Agreement may lead to disciplinary action, including termination, and to legal action for damages and injunctive relief.
+
+9. This Agreement is governed by the laws of India.
+
+For {{companyName}}
+
+
+{{signatory}}
+{{signatoryTitle}}
+
+
+Accepted by the Employee
+
+
+Signature: ____________________    Date: ______________
+{{name}}`
+  },
+  exit_undertaking: {
+    title: 'Exit Undertaking — Confidentiality and Company Property',
+    body: `Date: {{today}}
+
+To,
+{{companyName}}
+
+I, {{name}} (Employee Code: {{code}}), {{designation}}, whose last working day is {{exitDate}}, confirm that:
+
+1. I have returned all Company property in my possession, including laptop, ID card, access cards, documents and data storage devices.
+
+2. I have not kept any copy of Company, client or employee information in any form, on any device or account.
+
+3. I remain bound by the confidentiality obligations I accepted when joining, which continue after my employment ends.
+
+4. I will not use Company information or contacts in a way that harms the Company.
+
+5. My contact details for full and final settlement, PF and Form 16 are as recorded with the Company.
+
+
+Signature: ____________________
+
+Name: {{name}}`
   }
 };
 

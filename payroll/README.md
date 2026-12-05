@@ -14,7 +14,7 @@ It only lives in the same GitHub repository, in the `payroll/` folder.
 | Role | Who | Can do |
 |---|---|---|
 | **Master** | You | Everything: create/delete companies, create and disable logins, reset passwords, reopen a finalized payroll, download/restore backups, see the audit log. |
-| **Staff** | Your 1–2 internal people | Employees, payroll runs, PF/ESI/PT/TDS files, payslips, leave approval, helpdesk, notices, loans, letters, company settings. Works on all companies or only the ones you assign. Cannot manage logins or backups. |
+| **Staff** | Your 1–2 internal people | Employees, payroll runs, PF/ESI/PT/TDS files, payslips, leave approval, helpdesk, notices, loans, letters, company settings. Works on all companies or only the ones you assign. Cannot manage logins or backups. Sets and revises salaries **only if** you tick *Can set and revise salaries* on their login (e.g. your HR person); otherwise salaries are view-only for them. |
 | **Client** | Your client | Sees **only their own company**. Can view and download payroll, payslips and reports, record leave requests, and raise or reply to helpdesk tickets, and approve or reject expense claims. Cannot change anything else. |
 | **Employee** | An employee who claims expenses | Sees **only their own reimbursement claims**: uploads a bill or UPI screenshot, checks the details filled in from it, submits, and tracks status. One login per employee, linked to their employee record. |
 
@@ -62,6 +62,16 @@ Free-plan behaviour:
 - **Render:** after 15 minutes with no visitors the site sleeps, so the first visit afterwards takes about a minute to load.
 - **Supabase:** pauses the database only after a week with no use. It emails you first, and you can resume it with one click.
 
+### Optional: send documents by email
+
+Render's free plan blocks normal email (SMTP), so the app sends email through Brevo's web API (free: 300 emails a day, no card).
+
+1. Sign up at brevo.com. Under **Senders, Domains & Dedicated IPs → Senders**, add and verify the email address the documents should come from.
+2. Under **SMTP & API → API Keys**, create an API key.
+3. In Render, open the payroll service → **Environment**, add `BREVO_API_KEY` (the key), `MAIL_FROM` (the verified sender address) and optionally `MAIL_FROM_NAME` (e.g. "HR — Your Company"), and save. The service restarts.
+
+Without these settings, **Send documents** opens your own email app with To, CC, subject and a secure download link filled in.
+
 ### 4. Open the service's URL and set up
 
 - Sign in with the master login.
@@ -84,7 +94,20 @@ Without `DATABASE_URL`, data is stored as JSON files in `payroll/data/`. The fir
 ## Features
 
 - **Companies:** unlimited. Each company has its own PF and ESI codes, PAN/TAN, PT state, LWF rates, leave policy, weekly offs, letter templates and signatory.
-- **Employees:** personal, job, bank and statutory details, plus salary structure. Bulk import from CSV.
+- **Employees:** personal, job, bank and statutory details. Bulk import from CSV.
+- **Salary setup:**
+  - Each company has **salary formulas**, e.g. Basic = `GROSS * 50%`, HRA = `BASIC * 40%`, Special = `BALANCE`. Formulas can use `MIN()`, `MAX()` and `ROUND()`. They can be changed per employee.
+  - Enter a monthly gross or an annual CTC and the components are worked out. CTC includes employer PF and ESI, and gratuity if the company chooses.
+  - Every change is a **revision with an effective date**, and the history is kept. A revision that starts mid-month is pro-rated by days.
+  - A **back-dated** revision adds arrears to the next payroll for months already paid: Basic/DA arrears count for PF, allowance arrears do not.
+  - Only the master and staff given **salary rights** can set salaries. Everyone else sees them view-only.
+- **Statutory limits:** PF/EPS/EDLI ceilings, ESI limits and rates are kept in a dated table (Setup → Statutory Limits) that the master can edit. Each payroll month uses the row in force for it. The EPF wage ceiling is ₹25,000 from wage month Oct 2026 (S.O. 5109(E), 17-Sep-2026).
+- **Joining and exit documents:**
+  - Joining: offer letter, appointment letter and NDA.
+  - Exit: relieving letter, experience certificate, exit undertaking and F&F statement.
+  - When you add an employee or set an exit date, the app offers to send them.
+  - They are sent by email with your CC list (with Brevo set up), or through your email app. WhatsApp opens with the message ready.
+  - Each send makes a secure download link, valid for 30 days, and is logged on the employee.
 - **Payroll runs:**
   - Unpaid leave becomes LOP automatically, and loan EMIs are deducted automatically. Joiners and leavers are prorated.
   - Variable pay, and a per-month TDS override.
