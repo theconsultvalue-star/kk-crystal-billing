@@ -87,6 +87,36 @@ test('staff runs payroll; client can view but not change it', async () => {
   assert.equal((await master('POST', `/api/c/${ids.c1}/runs/${ids.run}/reopen`)).status, 200);
 });
 
+test('employee personal details, PF/ESI joining dates and nominees', async () => {
+  const base = { code: 'E9', name: 'Sita Rao', doj: '2025-04-01' };
+  const ok = await staff('POST', `/api/c/${ids.c1}/employees`, {
+    ...base, motherName: 'Lakshmi Rao', bloodGroup: 'b positive', maritalStatus: 'married', religion: 'hindu', category: 'gen',
+    pfJoinDate: '2025-04-01', esiJoinDate: '2025-04-10',
+    nominees: [{ name: 'Ravi Rao', relationship: 'spouse', dob: '1990-02-02', sharePercent: 60 }, { name: 'Anu Rao', relationship: 'Daughter', sharePercent: 40 }]
+  });
+  assert.equal(ok.status, 200, JSON.stringify(ok.data));
+  assert.equal(ok.data.bloodGroup, 'B+');
+  assert.equal(ok.data.category, 'General');
+  assert.equal(ok.data.maritalStatus, 'Married');
+  assert.equal(ok.data.nominees[0].relationship, 'Spouse');
+  const over = await staff('PUT', `/api/c/${ids.c1}/employees/${ok.data.id}`, { nominees: [{ name: 'A', sharePercent: 70 }, { name: 'B', sharePercent: 50 }] });
+  assert.equal(over.status, 400);
+  const early = await staff('PUT', `/api/c/${ids.c1}/employees/${ok.data.id}`, { pfJoinDate: '2025-01-01' });
+  assert.equal(early.status, 400);
+  const csv = await cust('GET', `/api/c/${ids.c1}/employees/export.csv`);
+  assert.equal(csv.status, 200);
+  assert.match(csv.data, /Nominee 2 Name/);
+  assert.match(csv.data, /Lakshmi Rao/);
+  const imp = await staff('POST', `/api/c/${ids.c1}/employees/import`, { csv:
+    'code,name,doj,motherName,bloodGroup,category,pfJoinDate,esiJoinDate,nomineeName,nomineeRelation\nE10,Mohan,01-05-2025,Kamla,O -ve,sc,01-05-2025,15-05-2025,Geeta,Mother\n' });
+  assert.equal(imp.data.imported, 1, JSON.stringify(imp.data));
+  const mohan = (await staff('GET', `/api/c/${ids.c1}/employees`)).data.find((e) => e.code === 'E10');
+  assert.equal(mohan.bloodGroup, 'O-');
+  assert.equal(mohan.category, 'SC');
+  assert.equal(mohan.esiJoinDate, '2025-05-15');
+  assert.equal(mohan.nominees[0].sharePercent, 100);
+});
+
 test('client can record leave and raise/reply to tickets, but not approve', async () => {
   const leave = await cust('POST', `/api/c/${ids.c1}/leaves`, { employeeId: ids.e1, type: 'CL', from: '2026-12-08', to: '2026-12-08' });
   assert.equal(leave.status, 200);

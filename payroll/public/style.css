@@ -137,3 +137,5 @@ code { background: #f3f4f6; padding: 1px 5px; border-radius: 4px; font-size: 12p
 .checks { display: flex; flex-wrap: wrap; gap: 6px 16px; }
 .checks label { color: var(--text); font-size: 13px; display: flex; gap: 6px; align-items: center; }
 [hidden] { display: none !important; }
+.field.check { flex-wrap: wrap; align-content: flex-start; }
+.field.check .help { flex-basis: 100%; }

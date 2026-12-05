@@ -98,6 +98,7 @@ app.get('/api/meta', (req, res) => {
     fixedComponents: engine.FIXED_COMPONENTS,
     variableEarnings: engine.VARIABLE_EARNINGS,
     ptStates: Object.entries(engine.PT_STATES).map(([code, s]) => ({ code, label: s.label })),
+    employeeOptions: EMP_OPTIONS,
     letterTypes: Object.entries(pdf.DEFAULT_TEMPLATES).map(([key, t]) => ({ key, title: t.title })),
     defaultTemplates: pdf.DEFAULT_TEMPLATES
   });
@@ -316,13 +317,58 @@ app.use('/api/c/:cid', wrap(async (req, res, next) => {
 // ---------------------------------------------------------------- employees
 const EMP_BOOL = ['pfApplicable', 'esiApplicable', 'ptApplicable', 'lwfApplicable', 'epsEligible', 'pfOnActual', 'esiContinueCover', 'disabled'];
 
+const EMP_OPTIONS = {
+  maritalStatus: ['Single', 'Married', 'Widowed', 'Divorced', 'Separated'],
+  bloodGroup: ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'],
+  religion: ['Hindu', 'Muslim', 'Christian', 'Sikh', 'Buddhist', 'Jain', 'Parsi', 'Other', 'Prefer not to say'],
+  category: ['General', 'OBC', 'SC', 'ST', 'EWS', 'Other'],
+  relationship: ['Spouse', 'Son', 'Daughter', 'Father', 'Mother', 'Brother', 'Sister', 'Other']
+};
+const CATEGORY_ALIASES = { gen: 'General', general: 'General', open: 'General', ur: 'General', unreserved: 'General', obc: 'OBC', sc: 'SC', st: 'ST', ews: 'EWS' };
+
+// Match a free-typed value to its option list (case-insensitive); keep it as typed if unknown.
+function pickOption(list, v) {
+  const t = String(v ?? '').trim();
+  if (!t) return '';
+  return list.find((o) => o.toLowerCase() === t.toLowerCase()) || t;
+}
+
+// "B positive", "b +ve", "AB-" → "B+", "B+", "AB-"
+function normBloodGroup(v) {
+  return String(v ?? '').replace(/\s+/g, '').replace(/(-ve|neg(ative)?)$/i, '-').replace(/(\+ve|ve|pos(itive)?)$/i, '+').toUpperCase();
+}
+
+function cleanNominees(list) {
+  if (!Array.isArray(list)) throw bad('Nominees must be a list.');
+  const out = list
+    .map((n) => ({
+      name: String(n.name || '').trim(),
+      relationship: pickOption(EMP_OPTIONS.relationship, n.relationship),
+      dob: String(n.dob || '').trim(),
+      sharePercent: Number(n.sharePercent) || 0,
+      phone: String(n.phone || '').trim(),
+      address: String(n.address || '').trim(),
+      aadhaar: String(n.aadhaar || '').trim()
+    }))
+    .filter((n) => n.name || n.relationship || n.dob || n.sharePercent || n.phone || n.address);
+  if (out.length > 10) throw bad('At most 10 nominees.');
+  for (const n of out) {
+    if (!n.name) throw bad('Every nominee needs a name.');
+    if (n.dob && !DATE_RE.test(n.dob)) throw bad(`Nominee ${n.name}: date of birth must be a date.`);
+    if (n.sharePercent < 0 || n.sharePercent > 100) throw bad(`Nominee ${n.name}: share must be between 0 and 100%.`);
+  }
+  const total = out.reduce((t, n) => t + n.sharePercent, 0);
+  if (out.length && total > 100.001) throw bad(`Nominee shares add up to ${total}% — they cannot exceed 100%.`);
+  return out;
+}
+
 function cleanEmployee(body) {
   const e = { ...body };
   delete e.id; delete e.companyId; delete e.createdAt; delete e.updatedAt;
   for (const k of ['code', 'name', 'pan', 'uan', 'esiNumber', 'aadhaar', 'bankAccount', 'bankIfsc']) if (k in e) e[k] = String(e[k] ?? '').trim();
   if (e.pan) e.pan = e.pan.toUpperCase();
   if (e.bankIfsc) e.bankIfsc = e.bankIfsc.toUpperCase();
-  for (const k of ['dob', 'doj', 'exitDate']) {
+  for (const k of ['dob', 'doj', 'exitDate', 'pfJoinDate', 'esiJoinDate']) {
     if (k in e && e[k] && !DATE_RE.test(e[k])) throw bad(`${k} must be a date (YYYY-MM-DD).`);
     if (k in e && !e[k]) e[k] = '';
   }
@@ -338,11 +384,18 @@ function cleanEmployee(body) {
     e.leaveOpening = lo;
   }
   for (const k of ['vpfPercent', 'taxDeductions', 'ctcAnnual']) if (k in e) e[k] = Number(e[k]) || 0;
+  for (const k of ['fatherName', 'motherName', 'spouseName']) if (k in e) e[k] = String(e[k] ?? '').trim();
+  if ('category' in e) e.category = CATEGORY_ALIASES[String(e.category || '').trim().toLowerCase()] || pickOption(EMP_OPTIONS.category, e.category);
+  for (const k of ['maritalStatus', 'religion']) if (k in e) e[k] = pickOption(EMP_OPTIONS[k], e[k]);
+  if ('bloodGroup' in e) e.bloodGroup = pickOption(EMP_OPTIONS.bloodGroup, normBloodGroup(e.bloodGroup));
+  if ('nominees' in e) e.nominees = cleanNominees(e.nominees);
   return e;
 }
 
 async function validateEmployee(companyId, e, selfId) {
   if (!e.name) throw bad('Employee name is required.');
+  if (e.pfJoinDate && e.doj && e.pfJoinDate < e.doj) throw bad('PF joining date cannot be before the date of joining.');
+  if (e.esiJoinDate && e.doj && e.esiJoinDate < e.doj) throw bad('ESI joining date cannot be before the date of joining.');
   if (!e.code) throw bad('Employee code is required.');
   if (!e.doj) throw bad('Date of joining is required.');
   const dup = (await store.list('employees', (x) => x.companyId === companyId && x.id !== selfId))
@@ -381,7 +434,8 @@ scoped.delete('/employees/:id', wrap(async (req, res) => {
 }));
 
 // CSV import
-const IMPORT_COLUMNS = ['code', 'name', 'gender', 'dob', 'doj', 'designation', 'department', 'email', 'phone', 'address', 'pan', 'aadhaar', 'uan', 'esiNumber', 'bankName', 'bankAccount', 'bankIfsc', ...engine.FIXED_COMPONENTS.map((c) => c.key), 'pfApplicable', 'esiApplicable', 'ptApplicable', 'taxRegime'];
+const IMPORT_COLUMNS = ['code', 'name', 'gender', 'dob', 'fatherName', 'motherName', 'spouseName', 'maritalStatus', 'bloodGroup', 'religion', 'category', 'doj', 'designation', 'department', 'email', 'phone', 'address', 'pan', 'aadhaar', 'uan', 'pfJoinDate', 'esiNumber', 'esiJoinDate', 'bankName', 'bankAccount', 'bankIfsc', ...engine.FIXED_COMPONENTS.map((c) => c.key), 'pfApplicable', 'esiApplicable', 'ptApplicable', 'taxRegime', 'nomineeName', 'nomineeRelation', 'nomineeDob', 'nomineeShare'];
+const IMPORT_DATES = ['dob', 'doj', 'pfJoinDate', 'esiJoinDate', 'nomineeDob'];
 
 function parseCsv(text) {
   const rows = [];
@@ -411,10 +465,38 @@ function normDate(s) {
 
 scoped.get('/employees/import-template.csv', (req, res) => {
   res.type('text/csv').attachment('employee-import-template.csv').send(reports.toCsv(IMPORT_COLUMNS, [[
-    'E001', 'Asha Verma', 'F', '1992-04-15', '2024-06-01', 'Accountant', 'Finance', 'asha@example.com', '9800000000', 'Mumbai',
-    'ABCDE1234F', '', '100000000001', '1000000001', 'HDFC Bank', '50100000000001', 'HDFC0000001', 12000, 0, 4800, 1600, 1250, 3350, 0, 'Y', 'Y', 'Y', 'new'
+    'E001', 'Asha Verma', 'F', '1992-04-15', 'Ramesh Verma', 'Sunita Verma', 'Vikas Verma', 'Married', 'B+', 'Hindu', 'General', '2024-06-01', 'Accountant', 'Finance', 'asha@example.com', '9800000000', 'Mumbai',
+    'ABCDE1234F', '', '100000000001', '2024-06-01', '1000000001', '2024-06-01', 'HDFC Bank', '50100000000001', 'HDFC0000001', 12000, 0, 4800, 1600, 1250, 3350, 0, 'Y', 'Y', 'Y', 'new',
+    'Vikas Verma', 'Spouse', '1990-01-20', 100
   ]]));
 });
+
+// Full employee master (opens in Excel), incl. personal, statutory and nominee details.
+scoped.get('/employees/export.csv', wrap(async (req, res) => {
+  const emps = (await store.list('employees', (e) => e.companyId === req.company.id))
+    .sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }));
+  const maxNom = Math.max(1, ...emps.map((e) => (e.nominees || []).length));
+  const gender = { M: 'Male', F: 'Female', O: 'Other' };
+  const header = ['Emp Code', 'Name', 'Gender', 'Date of Birth', "Father's Name", "Mother's Name", "Spouse's Name", 'Marital Status', 'Blood Group', 'Religion', 'Category',
+    'Mobile', 'Email', 'Address', 'Aadhaar', 'PAN', 'Designation', 'Department', 'Location', 'Date of Joining', 'Exit Date', 'Exit Reason',
+    'PF Applicable', 'UAN', 'PF Member ID', 'PF Joining Date', 'ESI Applicable', 'ESI IP No', 'ESI Joining Date',
+    'Bank', 'Account No', 'IFSC', ...engine.FIXED_COMPONENTS.map((c) => c.label), 'Monthly Gross'];
+  for (let i = 1; i <= maxNom; i++) header.push(`Nominee ${i} Name`, `Nominee ${i} Relationship`, `Nominee ${i} DOB`, `Nominee ${i} Share %`, `Nominee ${i} Mobile`, `Nominee ${i} Address`);
+  const yn = (b) => (b ? 'Y' : 'N');
+  const rows = emps.map((e) => {
+    const row = [e.code, e.name, gender[e.gender] || e.gender || '', e.dob, e.fatherName, e.motherName, e.spouseName, e.maritalStatus, e.bloodGroup, e.religion, e.category,
+      e.phone, e.email, e.address, e.aadhaar, e.pan, e.designation, e.department, e.location, e.doj, e.exitDate, e.exitReason,
+      yn(e.pfApplicable), e.uan, e.pfNumber, e.pfApplicable ? (e.pfJoinDate || e.doj) : '', yn(e.esiApplicable), e.esiNumber, e.esiApplicable ? (e.esiJoinDate || e.doj) : '',
+      e.bankName, e.bankAccount, e.bankIfsc, ...engine.FIXED_COMPONENTS.map((c) => (e.salary || {})[c.key] || 0), engine.monthlyFixedGross(e)];
+    for (let i = 0; i < maxNom; i++) {
+      const n = (e.nominees || [])[i] || {};
+      row.push(n.name, n.relationship, n.dob, n.sharePercent ?? '', n.phone, n.address);
+    }
+    return row;
+  });
+  const name = `${(req.company.name || 'company').replace(/[^\w]+/g, '_')}_Employee_Master.csv`;
+  res.type('text/csv').attachment(name).send('\ufeff' + reports.toCsv(header, rows));
+}));
 
 scoped.post('/employees/import', wrap(async (req, res) => {
   const rows = parseCsv(String((req.body || {}).csv || ''));
@@ -434,12 +516,17 @@ scoped.post('/employees/import', wrap(async (req, res) => {
         const v = get(c);
         if (v === undefined) continue;
         if (engine.FIXED_COMPONENTS.some((f) => f.key === c)) raw.salary[c] = v;
-        else raw[c] = ['dob', 'doj'].includes(c) ? normDate(v) : v;
+        else raw[c] = IMPORT_DATES.includes(c) ? normDate(v) : v;
       }
+      const nominee = { name: raw.nomineeName, relationship: raw.nomineeRelation, dob: raw.nomineeDob, sharePercent: raw.nomineeShare === undefined || raw.nomineeShare === '' ? (raw.nomineeName ? 100 : 0) : raw.nomineeShare };
+      for (const k of ['nomineeName', 'nomineeRelation', 'nomineeDob', 'nomineeShare']) delete raw[k];
+      if (nominee.name) raw.nominees = [nominee];
       if (raw.gender) raw.gender = /^f/i.test(raw.gender) ? 'F' : /^o/i.test(raw.gender) ? 'O' : 'M';
       for (const k of ['pfApplicable', 'esiApplicable', 'ptApplicable']) if (raw[k] === '') delete raw[k];
       const e = { ...EMP_DEFAULTS, ...cleanEmployee(raw), companyId: req.company.id };
       if (!e.code || !e.name || !e.doj) throw new Error('code, name and doj are required');
+      if (e.pfJoinDate && e.pfJoinDate < e.doj) throw new Error('pfJoinDate is before doj');
+      if (e.esiJoinDate && e.esiJoinDate < e.doj) throw new Error('esiJoinDate is before doj');
       if (seen.has(e.code.toLowerCase())) throw new Error(`duplicate code ${e.code}`);
       seen.add(e.code.toLowerCase());
       created.push(e);

@@ -110,7 +110,7 @@ function form(specs, values = {}) {
 
 function modal({ title, body, actions = [], left = [], narrow, readOnly }) {
   if (readOnly) {
-    body.querySelectorAll('input, select, textarea').forEach((el) => { el.disabled = true; });
+    body.querySelectorAll('input, select, textarea, button').forEach((el) => { el.disabled = true; });
     body.prepend(h('div', { class: 'readonly-note' }, 'View only — your login cannot change this.'));
     actions = actions.filter((a) => a.keepReadOnly); left = [];
   }
@@ -345,13 +345,20 @@ function employeeModal(emp) {
     const vals = salary.read().salary || {};
     totalEl.textContent = inr(Object.values(vals).reduce((s, v) => s + (Number(v) || 0), 0));
   };
+  const opts = (k) => [{ value: '', label: '—' }, ...state.meta.employeeOptions[k].map((x) => ({ value: x, label: x }))];
   const ptOpts = [{ value: '', label: `Company default (${(state.meta.ptStates.find((s) => s.code === c.ptState) || {}).label || 'None'})` }, ...state.meta.ptStates.map((s) => ({ value: s.code, label: s.label }))];
   const personal = form([
     { key: 'code', label: 'Employee code', required: true },
     { key: 'name', label: 'Full name', required: true },
     { key: 'gender', label: 'Gender', type: 'select', options: [{ value: 'M', label: 'Male' }, { value: 'F', label: 'Female' }, { value: 'O', label: 'Other' }] },
     { key: 'dob', label: 'Date of birth', type: 'date' },
-    { key: 'fatherName', label: "Father's / spouse's name" },
+    { key: 'fatherName', label: "Father's name" },
+    { key: 'motherName', label: "Mother's name" },
+    { key: 'maritalStatus', label: 'Marital status', type: 'select', options: opts('maritalStatus') },
+    { key: 'spouseName', label: "Spouse's name" },
+    { key: 'bloodGroup', label: 'Blood group', type: 'select', options: opts('bloodGroup') },
+    { key: 'religion', label: 'Religion', type: 'select', options: opts('religion') },
+    { key: 'category', label: 'Category (caste)', type: 'select', options: opts('category'), help: 'General or reserved (OBC / SC / ST / EWS)' },
     { key: 'phone', label: 'Mobile' },
     { key: 'email', label: 'Email', type: 'email' },
     { key: 'aadhaar', label: 'Aadhaar' },
@@ -372,11 +379,13 @@ function employeeModal(emp) {
     { key: 'pfApplicable', label: 'PF applicable', type: 'checkbox' },
     { key: 'uan', label: 'UAN (12 digits)' },
     { key: 'pfNumber', label: 'PF member ID' },
+    { key: 'pfJoinDate', label: 'EPF joining date', type: 'date', help: 'Blank = same as date of joining' },
     { key: 'pfOnActual', label: 'PF on actual wages (above ceiling)', type: 'checkbox' },
     { key: 'epsEligible', label: 'EPS (pension) member', type: 'checkbox', help: 'Untick for excluded members. EPS stops automatically at 58.' },
     { key: 'vpfPercent', label: 'Voluntary PF %', type: 'number' },
     { key: 'esiApplicable', label: 'ESI applicable', type: 'checkbox', help: 'Covered while gross ≤ ₹21,000' },
     { key: 'esiNumber', label: 'ESI IP number (10 digits)' },
+    { key: 'esiJoinDate', label: 'ESI joining date', type: 'date', help: 'Blank = same as date of joining' },
     { key: 'esiContinueCover', label: 'Keep ESI till contribution period ends', type: 'checkbox', help: 'Tick when pay crosses ₹21,000 mid-period (Apr–Sep / Oct–Mar).' },
     { key: 'disabled', label: 'Person with disability', type: 'checkbox', help: 'ESI ceiling ₹25,000' },
     { key: 'ptApplicable', label: 'Professional Tax applicable', type: 'checkbox' },
@@ -394,15 +403,44 @@ function employeeModal(emp) {
   const leaveOpening = form((c.leaveTypes || []).filter((t) => t.paid).map((t) => ({ key: `leaveOpening.${t.code}`, label: `${t.name} opening balance`, type: 'number' })), emp);
   updateTotal();
 
+  // Nominees (PF Form 2 / ESI / gratuity): any number of rows, shares must total 100%.
+  const nominees = JSON.parse(JSON.stringify(emp.nominees || []));
+  const nomWrap = h('div');
+  const shareNote = h('span', { class: 'help' });
+  const relOpts = ['', ...state.meta.employeeOptions.relationship];
+  const updateShare = () => {
+    const t = nominees.reduce((a, n) => a + (Number(n.sharePercent) || 0), 0);
+    shareNote.textContent = nominees.length ? `Total share: ${t}%${Math.abs(t - 100) > 0.001 ? ' — should add up to 100%' : ' ✓'}` : 'No nominee added yet.';
+    shareNote.style.color = nominees.length && Math.abs(t - 100) > 0.001 ? 'var(--warn)' : '';
+  };
+  const drawNominees = () => {
+    const cell = (n, key, attrs = {}) => h('input', { value: n[key] ?? '', ...attrs, oninput: (e) => { n[key] = e.target.value; if (key === 'sharePercent') updateShare(); } });
+    nomWrap.replaceChildren(nominees.length ? h('div', { class: 'table-wrap' }, h('table', {},
+      h('thead', {}, h('tr', {}, ['Name', 'Relationship', 'Date of birth', 'Share %', 'Mobile', 'Address', ''].map((x) => h('th', {}, x)))),
+      h('tbody', {}, nominees.map((n, i) => h('tr', {},
+        h('td', {}, cell(n, 'name', { style: 'width:150px' })),
+        h('td', {}, (() => { const sel = h('select', { onchange: (e) => { n.relationship = e.target.value; } }, relOpts.map((r) => h('option', { value: r }, r || '—'))); sel.value = n.relationship || ''; return sel; })()),
+        h('td', {}, cell(n, 'dob', { type: 'date' })),
+        h('td', {}, cell(n, 'sharePercent', { type: 'number', min: 0, max: 100, style: 'width:70px' })),
+        h('td', {}, cell(n, 'phone', { style: 'width:110px' })),
+        h('td', {}, cell(n, 'address', { style: 'width:170px' })),
+        h('td', {}, h('button', { class: 'btn-sm btn-danger', type: 'button', onclick: () => { nominees.splice(i, 1); drawNominees(); } }, 'Remove'))))))) : null,
+    h('div', { class: 'toolbar', style: 'margin-top:8px' },
+      h('button', { class: 'btn-sm', type: 'button', onclick: () => { nominees.push({ name: '', relationship: '', dob: '', sharePercent: nominees.length ? 0 : 100, phone: '', address: '' }); drawNominees(); } }, '+ Add nominee'), shareNote));
+    updateShare();
+  };
+  drawNominees();
+
   const body = h('div', {},
     h('fieldset', {}, h('legend', {}, 'Personal'), personal.node),
     h('fieldset', {}, h('legend', {}, 'Employment'), job.node),
     h('fieldset', {}, h('legend', {}, 'Salary structure'), salary.node, h('p', {}, 'Monthly gross: ', totalEl)),
     h('fieldset', {}, h('legend', {}, 'Statutory (PF / ESI / PT / Tax)'), statutory.node),
+    h('fieldset', {}, h('legend', {}, 'Nominees (PF / ESI / gratuity)'), nomWrap),
     h('fieldset', {}, h('legend', {}, 'Bank'), bank.node),
     h('fieldset', {}, h('legend', {}, 'Leave opening balances (carried forward)'), leaveOpening.node));
 
-  const read = () => ({ ...personal.read(), ...job.read(), ...statutory.read(), ...bank.read(), ...salary.read(), ...leaveOpening.read() });
+  const read = () => ({ ...personal.read(), ...job.read(), ...statutory.read(), ...bank.read(), ...salary.read(), ...leaveOpening.read(), nominees });
   modal({
     title: isNew ? 'Add employee' : `${emp.name} (${emp.code})`,
     body,
@@ -452,6 +490,7 @@ PAGES.employees = async () => {
   const search = h('input', { placeholder: 'Search name, code, department…', oninput: (e) => { q = e.target.value.toLowerCase(); draw(); } });
   const sel = h('select', { onchange: (e) => { filter = e.target.value; draw(); } }, h('option', { value: 'active' }, 'Active'), h('option', { value: 'exited' }, 'Exited'), h('option', { value: 'all' }, 'All'));
   return h('div', {}, pageHead('Employees', `${state.employees.filter(isActive).length} active`, search, sel,
+    h('a', { class: 'btn', href: curl('/employees/export.csv') }, 'Download employee master'),
     canEdit() && h('button', { onclick: importModal }, 'Import CSV'), canEdit() && h('button', { class: 'btn-primary', onclick: () => employeeModal() }, '+ Add employee')),
   h('div', { class: 'card' }, listWrap));
 };
