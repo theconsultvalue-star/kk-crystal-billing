@@ -1,0 +1,25 @@
+# Render Blueprint for the Payroll & HR app (free plan, no credit card).
+# In Render: New → Blueprint → pick this repository. Only the payroll app is
+# defined here; it does not touch the KK Billing deployment.
+services:
+  - type: web
+    name: payroll-hr
+    runtime: node
+    plan: free
+    rootDir: payroll
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: DATABASE_URL        # Supabase "Session pooler" connection string
+        sync: false
+      - key: MASTER_USERNAME     # your login name
+        sync: false
+      - key: MASTER_PASSWORD     # your first password (change it later in the app)
+        sync: false
+      - key: MASTER_NAME
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true

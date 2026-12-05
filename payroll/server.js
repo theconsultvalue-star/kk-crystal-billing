@@ -42,6 +42,9 @@ const forbidden = (msg = 'You do not have permission to do that.') => new HttpEr
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
+// Health check for the host (no data, no login).
+app.get('/healthz', (req, res) => res.type('text/plain').send('ok'));
+
 // Changes must come from the app itself (blocks cross-site form posts).
 app.use('/api', (req, res, next) => {
   if (req.method !== 'GET' && req.method !== 'HEAD' && req.get('X-Requested-With') !== 'payroll-app') {
@@ -839,6 +842,10 @@ app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
 });
 
 async function start(port = PORT) {
+  // Hosts like Render wipe local files on every restart — never run there without a database.
+  if ((process.env.RENDER || process.env.NODE_ENV === 'production') && !db.isEnabled()) {
+    throw new Error('DATABASE_URL is not set. Add your Supabase connection string, otherwise all data would be lost on restart.');
+  }
   if (db.isEnabled()) await db.ensureSchema();
   await auth.bootstrapMaster();
   await auth.getSecret();

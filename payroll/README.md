@@ -41,28 +41,25 @@ Don't reuse the billing project, so the two sets of data stay apart.
 
 The app creates its own table (`payroll_kv`) on first start.
 
-### 2. Create a new web service
+### 2. Create the website on Render (free, no card)
 
-Create a new web service on the same host you use for KK Billing (for example Render: **New → Web Service**, pick this repository):
+- Sign up at render.com with your GitHub account.
+- Click **New → Blueprint**, pick the `kk-crystal-billing` repository and the branch holding this app. Render reads `render.yaml` and sets up a free service called `payroll-hr` from the `payroll/` folder.
+
+### 3. Fill in the settings Render asks for
 
 | Setting | Value |
 |---|---|
-| Root directory | `payroll` |
-| Build command | `npm install` |
-| Start command | `npm start` |
-| Instances | **1** (data is cached in memory, so it must not run on several instances) |
-
-### 3. Set environment variables (secrets) on that service
-
-| Variable | Value |
-|---|---|
 | `DATABASE_URL` | The Supabase connection string from step 1 |
 | `MASTER_USERNAME` | Your login name, e.g. `kkadmin` |
-| `MASTER_PASSWORD` | A strong password. Only used to create the master login on first start; change it later from the app. |
-| `MASTER_NAME` | Your display name (optional) |
-| `SESSION_SECRET` | A long random string, e.g. from `openssl rand -hex 32`. Optional: if it's missing, the app generates one and stores it in the database. |
+| `MASTER_PASSWORD` | A strong password (8+ characters, letters and numbers) |
+| `MASTER_NAME` | Your display name |
 
-The host supplies `PORT` automatically.
+`SESSION_SECRET` is generated automatically. Click **Apply** and wait 2–3 minutes for the first deploy.
+
+Free-plan behaviour:
+- **Render:** after 15 minutes with no visitors the site sleeps, so the first visit afterwards takes about a minute to load.
+- **Supabase:** pauses the database only after a week with no use. It emails you first, and you can resume it with one click.
 
 ### 4. Open the service's URL and set up
 
