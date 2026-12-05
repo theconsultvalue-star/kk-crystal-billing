@@ -291,13 +291,15 @@ PAGES.company = async () => {
   const tpl = { ...state.meta.defaultSalaryTemplate, ...(c.salaryTemplate || {}) };
   const tplForm = form([
     ...state.meta.fixedComponents.map((x) => ({ key: x.key, label: x.label })),
-    { key: 'ctcIncludesGratuity', label: 'CTC includes gratuity (4.81% of Basic+DA)', type: 'checkbox', help: 'Used when a salary is entered as annual CTC. Employer PF and ESI are always included.' }
-  ], { ...tpl, ctcIncludesGratuity: !!c.ctcIncludesGratuity });
+    { key: 'ctcIncludesGratuity', label: 'CTC includes gratuity (4.81% of Basic+DA)', type: 'checkbox', help: 'Used when a salary is entered as annual CTC. Employer PF and ESI are always included.' },
+    { key: 'roundComponents', label: 'Rounding of Basic, HRA, LTA etc.', type: 'select', options: window.SalaryCalc.ROUNDING_OPTIONS.components },
+    { key: 'roundBalance', label: 'Rounding of the BALANCE component (Special Allowance)', type: 'select', options: window.SalaryCalc.ROUNDING_OPTIONS.balance, help: 'Rounding the balance moves the gross / CTC by that small amount.' }
+  ], { ...tpl, ctcIncludesGratuity: !!c.ctcIncludesGratuity, roundComponents: (c.salaryRounding || {}).components || 'nearest', roundBalance: window.SalaryCalc.balanceCode((c.salaryRounding || {}).balance) });
   const sampleIn = h('input', { type: 'number', value: 40000, style: 'width:140px' });
   const sampleType = h('select', { onchange: (e) => { sampleIn.value = e.target.value === 'ctc' ? 2300000 : 40000; drawSample(); } }, h('option', { value: 'gross' }, 'monthly gross'), h('option', { value: 'ctc' }, 'annual CTC'));
   const sampleOut = h('div');
-  const readTpl = () => { const v = tplForm.read(); const t = {}; for (const x of state.meta.fixedComponents) t[x.key] = v[x.key]; return { t, g: v.ctcIncludesGratuity }; };
-  const drawSample = () => { const { t, g } = readTpl(); sampleOut.replaceChildren(salaryBreakup(window.SalaryCalc.compute({ total: sampleIn.value, totalType: sampleType.value, formulas: t, opts: { pfCeiling: 25000, pfOnActual: c.pfRestrictToCeiling === false, ctcIncludesGratuity: g } }))); };
+  const readTpl = () => { const v = tplForm.read(); const t = {}; for (const x of state.meta.fixedComponents) t[x.key] = v[x.key]; return { t, g: v.ctcIncludesGratuity, r: window.SalaryCalc.cleanRounding({ components: v.roundComponents, balance: v.roundBalance }) }; };
+  const drawSample = () => { const { t, g, r } = readTpl(); sampleOut.replaceChildren(salaryBreakup(window.SalaryCalc.compute({ total: sampleIn.value, totalType: sampleType.value, formulas: t, opts: { pfCeiling: 25000, pfOnActual: c.pfRestrictToCeiling === false, ctcIncludesGratuity: g, rounding: r } }))); };
   tplForm.node.addEventListener('input', drawSample); tplForm.node.addEventListener('change', drawSample); sampleIn.addEventListener('input', drawSample); setTimeout(drawSample);
   // Ready-made templates: fill the boxes, then edit and save as usual.
   const presetSel = h('select', { onchange: (e) => {
@@ -320,8 +322,8 @@ PAGES.company = async () => {
 
   const save = async () => {
     try {
-      const { t, g } = readTpl();
-      const body = { ...general.read(), ...statutory.read(), ...docSettings.read(), salaryTemplate: t, ctcIncludesGratuity: g, leaveTypes, weeklyOffs: offs.map((l) => l.querySelector('input')).filter((i) => i.checked).map((i) => Number(i.dataset.dow)) };
+      const { t, g, r } = readTpl();
+      const body = { ...general.read(), ...statutory.read(), ...docSettings.read(), salaryTemplate: t, ctcIncludesGratuity: g, salaryRounding: r, leaveTypes, weeklyOffs: offs.map((l) => l.querySelector('input')).filter((i) => i.checked).map((i) => Number(i.dataset.dow)) };
       await api('PUT', `/api/companies/${c.id}`, body);
       await loadCompanies(); toast('Company settings saved.');
     } catch (e) { fail(e); }
@@ -331,7 +333,7 @@ PAGES.company = async () => {
     h('div', { class: 'card' }, h('h2', {}, 'Company details'), general.node),
     h('div', { class: 'card' }, h('h2', {}, 'Statutory & payroll settings'), statutory.node),
     h('div', { class: 'card' }, h('h2', {}, 'Salary formulas'),
-      h('p', { class: 'help' }, 'How a total salary is split into components for this company. Write GROSS * 50% for half the gross, MCTC * 50% for half the monthly CTC (CTC ÷ 12), BASIC * 40% for 40% of Basic, a plain number for a fixed amount, and BALANCE for the component that takes whatever is left. MIN(), MAX() and ROUND() also work. Gratuity Allowance is paid in the salary and deducted again the same month (e.g. BASIC * 4.81%), so CTC = gross + employer PF — leave it 0 if you use "CTC includes gratuity" instead. Each employee can have their own formulas in their salary setup.'),
+      h('p', { class: 'help' }, 'How a total salary is split into components for this company. Write CTC * 50% (or 50% of CTC) for half the monthly CTC, GROSS * 50% for half the gross, BASIC * 40% for 40% of Basic, a plain number for a fixed amount, and BALANCE for the component that takes whatever is left. All components are monthly, so CTC here is the monthly CTC (annual ÷ 12); ACTC is the annual figure. MIN(), MAX(), ROUND(x, d), ROUNDUP(x, d) and ROUNDDOWN(x, d) also work (d = -1 for nearest ₹10, -2 for ₹100). Gratuity Allowance is paid in the salary and deducted again the same month (e.g. BASIC * 4.81%), so CTC = gross + employer PF — leave it 0 if you use "CTC includes gratuity" instead. Each employee can have their own formulas in their salary setup.'),
       h('div', { class: 'toolbar', style: 'margin-bottom:10px' }, presetSel),
       tplForm.node, h('div', { class: 'toolbar', style: 'margin:10px 0' }, h('span', {}, 'Try it with a'), sampleType, h('span', {}, 'of ₹'), sampleIn), sampleOut),
     h('div', { class: 'card' }, h('h2', {}, 'Documents & email'), h('p', { class: 'help' }, 'Used when sending joining and exit documents to employees.'), docSettings.node),
@@ -472,7 +474,7 @@ function employeeModal(emp) {
   let salaryNode;
   if (isNew) {
     if (canSalary()) {
-      newSalary = salaryEditor({ template: { ...state.meta.defaultSalaryTemplate, ...(c.salaryTemplate || {}) }, opts: empCalc(emp, { pfOnActual: c.pfRestrictToCeiling === false, ctcIncludesGratuity: !!c.ctcIncludesGratuity }) });
+      newSalary = salaryEditor({ template: { ...state.meta.defaultSalaryTemplate, ...(c.salaryTemplate || {}) }, opts: empCalc(emp, { pfOnActual: c.pfRestrictToCeiling === false, ctcIncludesGratuity: !!c.ctcIncludesGratuity, rounding: window.SalaryCalc.cleanRounding(c.salaryRounding) }) });
       salaryNode = h('div', {}, h('p', { class: 'help' }, 'Applies from the date of joining. Later changes are made as revisions with an effective date.'), newSalary.node);
     } else salaryNode = h('p', { class: 'help' }, 'Salary is set by a login with salary rights (master, or staff given the right in Users & Logins) after the employee is added.');
   } else {
@@ -1082,8 +1084,17 @@ function salaryEditor({ template, opts, start = {}, withDate }) {
     { key: 'mode', label: 'How to set it', type: 'select', options: [{ value: 'formula', label: 'Total amount + formulas' }, { value: 'manual', label: 'Enter each component' }] },
     { key: 'totalType', label: 'Total is', type: 'select', options: [{ value: 'gross', label: 'Monthly gross salary' }, { value: 'ctc', label: 'Annual CTC' }] },
     { key: 'total', label: 'Total amount (₹)', type: 'number' },
+    { key: 'roundComponents', label: 'Round Basic, HRA etc.', type: 'select', options: window.SalaryCalc.ROUNDING_OPTIONS.components },
+    { key: 'roundBalance', label: 'Round the balance (Special Allowance)', type: 'select', options: window.SalaryCalc.ROUNDING_OPTIONS.balance },
     ...(withDate ? [{ key: 'note', label: 'Reason / note', placeholder: 'e.g. Annual increment 2027', wide: true }] : [])
-  ], { mode: 'formula', totalType: 'gross', ...start });
+  ], {
+    mode: 'formula',
+    // CTC-based formulas: start with "Annual CTC" as the total.
+    totalType: Object.values(formulas).some(window.SalaryCalc.usesCtc) ? 'ctc' : 'gross',
+    ...start,
+    roundComponents: ((start.rounding || opts.rounding) || {}).components || 'nearest',
+    roundBalance: window.SalaryCalc.balanceCode(((start.rounding || opts.rounding) || {}).balance)
+  });
   const fInputs = {}, mInputs = {};
   const preview = h('div');
   const formulaGrid = h('div', { class: 'form-grid' }, comps.map((c) => {
@@ -1094,11 +1105,12 @@ function salaryEditor({ template, opts, start = {}, withDate }) {
     mInputs[c.key] = h('input', { type: 'number', value: (start.salary || {})[c.key] || '', oninput: () => update() });
     return h('div', { class: 'field' }, h('label', {}, `${c.label} (monthly)`), mInputs[c.key]);
   }));
-  const fHelp = h('p', { class: 'help' }, 'Formulas: GROSS × 50% is written GROSS * 50%. Use GROSS, CTC, or any component above (BASIC, DA, HRA…), MIN(), MAX(), ROUND(). BALANCE = whatever is left of the total. Defaults come from Company Settings → Salary formulas.');
+  const fHelp = h('p', { class: 'help' }, 'Formulas: 50% of CTC is written CTC * 50% (CTC = monthly CTC, annual ÷ 12 — works whether you enter annual CTC or monthly gross). Also GROSS, ACTC (annual CTC), any component above (BASIC, DA, HRA…), MIN(), MAX(), ROUND(), ROUNDUP(), ROUNDDOWN(). BALANCE = whatever is left of the total. Defaults come from Company Settings → Salary formulas.');
   const field = (k) => base.inputs.find((x) => x.s.key === k).input;
   const read = () => {
     const v = base.read();
-    const out = { ...v, formulas: {}, salary: {} };
+    const out = { ...v, formulas: {}, salary: {}, rounding: window.SalaryCalc.cleanRounding({ components: v.roundComponents, balance: v.roundBalance }) };
+    delete out.roundComponents; delete out.roundBalance;
     for (const c of comps) { out.formulas[c.key] = fInputs[c.key].value; out.salary[c.key] = Number(mInputs[c.key].value) || 0; }
     return out;
   };
@@ -1106,16 +1118,16 @@ function salaryEditor({ template, opts, start = {}, withDate }) {
     const v = read();
     if (v.mode === 'manual') return window.SalaryCalc.compute({ total: Object.values(v.salary).reduce((a, b) => a + b, 0), formulas: Object.fromEntries(comps.map((c) => [c.key, String(v.salary[c.key])])), opts });
     if (!Number(v.total)) return null;
-    return window.SalaryCalc.compute({ total: v.total, totalType: v.totalType, formulas: v.formulas, opts });
+    return window.SalaryCalc.compute({ total: v.total, totalType: v.totalType, formulas: v.formulas, opts: { ...opts, rounding: v.rounding } });
   };
   function update() {
     const manual = field('mode').value === 'manual';
     formulaWrap.hidden = manual; manualGrid.hidden = !manual;
-    field('totalType').closest('.field').hidden = manual; field('total').closest('.field').hidden = manual;
+    for (const k of ['totalType', 'total', 'roundComponents', 'roundBalance']) field(k).closest('.field').hidden = manual;
     preview.replaceChildren(salaryBreakup(compute()));
   }
   const formulaWrap = h('div', {}, h('h3', {}, 'Formulas'), fHelp, formulaGrid);
-  ['mode', 'totalType', 'total'].forEach((k) => { field(k).addEventListener('input', update); field(k).addEventListener('change', update); });
+  ['mode', 'totalType', 'total', 'roundComponents', 'roundBalance'].forEach((k) => { field(k).addEventListener('input', update); field(k).addEventListener('change', update); });
   const node = h('div', {}, base.node, formulaWrap, manualGrid, h('h3', {}, 'Resulting structure'), preview);
   setTimeout(update);
   return { node, read, compute };
@@ -1141,7 +1153,7 @@ async function salaryModal(emp, onChange) {
   const nextMonth = (() => { const t = new Date(); return new Date(Date.UTC(t.getFullYear(), t.getMonth() + 1, 1)).toISOString().slice(0, 10); })();
   const ed = salaryEditor({
     template: d.template, opts: d.opts, withDate: true,
-    start: { effectiveFrom: latest ? nextMonth : emp.doj, mode: latest && latest.mode === 'manual' ? 'manual' : 'formula', totalType: (latest && latest.totalType) || 'gross', total: latest ? latest.total : '', formulas: (latest && latest.formulas) || {}, salary: d.current }
+    start: { effectiveFrom: latest ? nextMonth : emp.doj, mode: latest && latest.mode === 'manual' ? 'manual' : 'formula', ...(latest && latest.totalType ? { totalType: latest.totalType } : {}), total: latest ? latest.total : '', formulas: (latest && latest.formulas) || {}, rounding: latest && latest.rounding, salary: d.current }
   });
   modal({
     title: `Salary — ${emp.name} (${emp.code})`,

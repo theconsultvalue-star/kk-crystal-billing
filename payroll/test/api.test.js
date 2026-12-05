@@ -224,6 +224,14 @@ test('salary rights, formula setup, back-dated revision arrears and statutory li
   assert.equal((await staff('GET', `${C}/employees`)).data.find((e) => e.id === eid).salary.basic, 15000);
   // Bad formulas are refused.
   assert.equal((await staff('POST', `${C}/employees/${eid}/salary-revisions`, { effectiveFrom: '2026-09-01', total: 36000, formulas: { basic: 'HRA * 2' } })).status, 400);
+  // Basic as % of CTC and rounding of Special, through the API (preview, not saved).
+  const pv = (await staff('POST', `${C}/salary/preview`, { total: 2300000, totalType: 'ctc', formulas: { basic: 'CTC * 50%', hra: 'BASIC * 50%', special: 'BALANCE' }, rounding: { balance: 'down:100' } })).data;
+  assert.equal(pv.salary.basic, 95833);
+  assert.equal(pv.salary.special % 100, 0);
+  // Company rounding setting is cleaned and kept.
+  const co = (await master('PUT', `/api/companies/${ids.c2}`, { salaryRounding: { components: 'down', balance: 'up:10' } })).data;
+  assert.deepEqual(co.salaryRounding, { components: 'down', balance: { mode: 'up', to: 10 } });
+  await master('PUT', `/api/companies/${ids.c2}`, { salaryRounding: {} });
 
   for (const m of ['2026-09', '2026-10']) {
     const r = await staff('POST', `${C}/runs`, { month: m });

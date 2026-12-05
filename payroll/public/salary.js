@@ -3,10 +3,15 @@
 // Each component has a formula, e.g.
 //   basic: GROSS * 50%      hra: BASIC * 40%      conveyance: 1600
 //   special: BALANCE        (whatever is left of the total)
-// Names usable in formulas: GROSS (monthly gross), CTC (annual CTC — only when
-// the salary is entered as CTC), MCTC (monthly CTC = CTC / 12), and the
-// components listed ABOVE the one being calculated (BASIC, DA, HRA,
-// CONVEYANCE, MEDICAL, LTA, SPECIAL, OTHER, GRATUITY). Functions: MIN, MAX, ROUND.
+// Names usable in formulas (all components are monthly): GROSS (monthly
+// gross), CTC or MCTC (monthly CTC = annual CTC / 12), ACTC (annual CTC), and
+// the components listed ABOVE the one being calculated (BASIC, DA, HRA,
+// CONVEYANCE, MEDICAL, LTA, SPECIAL, OTHER, GRATUITY). "50% of CTC" also works.
+// Functions: MIN, MAX, ROUND(x, d), ROUNDUP(x, d), ROUNDDOWN(x, d) — d as in
+// Excel: 0 = whole rupee, -1 = nearest 10, -2 = nearest 100.
+//
+// Rounding (opts.rounding): components 'nearest' | 'up' | 'down' (to ₹1), and
+// the BALANCE component { mode: 'exact' | 'nearest' | 'up' | 'down', to: 1|10|100 }.
 //
 // GRATUITY is gratuity paid in the salary and recovered the same month, so the
 // CTC is gross + employer PF (e.g. GRATUITY = BASIC * 4.81%).
@@ -30,13 +35,21 @@
   const PRESETS = {
     standard: { label: 'Standard (Basic 50% of gross)', formulas: DEFAULT_TEMPLATE, ctcIncludesGratuity: false },
     ctcBased: {
-      label: 'CTC-based — Basic 50% of monthly CTC, HRA 50% of Basic, gratuity paid & recovered',
-      formulas: { basic: 'MCTC * 50%', da: '0', hra: 'BASIC * 50%', conveyance: '0', medical: '0', lta: 'BASIC * 15.625%', special: 'BALANCE', other: '0', gratuity: 'BASIC * 4.81%' },
+      label: 'CTC-based — Basic 50% of CTC, HRA 50% of Basic, gratuity paid & recovered',
+      formulas: { basic: 'CTC * 50%', da: '0', hra: 'BASIC * 50%', conveyance: '0', medical: '0', lta: 'BASIC * 15.625%', special: 'BALANCE', other: '0', gratuity: 'BASIC * 4.81%' },
       ctcIncludesGratuity: false
     }
   };
-  const usesCtc = (f) => /\b(M?CTC)\b/i.test(String(f || ''));
-  const FUNCS = { MIN: Math.min, MAX: Math.max, ROUND: (x, d) => { const f = 10 ** (d || 0); return Math.round(x * f) / f; } };
+  const usesCtc = (f) => /\b(M?CTC|ACTC)\b/i.test(String(f || ''));
+  const eps = 1e-9;
+  const FUNCS = {
+    MIN: Math.min, MAX: Math.max,
+    ROUND: (x, d) => { const f = 10 ** (d || 0); return Math.round(x * f) / f; },
+    ROUNDUP: (x, d) => { const f = 10 ** (d || 0); return Math.ceil(x * f - eps) / f; },
+    ROUNDDOWN: (x, d) => { const f = 10 ** (d || 0); return Math.floor(x * f + eps) / f; }
+  };
+  const ROUND_MODES = { nearest: Math.round, up: (x) => Math.ceil(x - eps), down: (x) => Math.floor(x + eps) };
+  const roundTo = (x, mode, to) => (ROUND_MODES[mode] || Math.round)(x / (to || 1)) * (to || 1);
 
   function tokenize(src) {
     const out = [];
@@ -46,6 +59,7 @@
     re.lastIndex = 0;
     while (re.lastIndex < text.length && (m = re.exec(text))) {
       if (m[1] !== undefined) out.push({ t: 'num', v: Number(m[1]) });
+      else if (m[2] !== undefined && m[2].toUpperCase() === 'OF') out.push({ t: 'op', v: '*' }); // "50% of CTC"
       else if (m[2] !== undefined) out.push({ t: 'id', v: m[2].toUpperCase() });
       else if (m[3] !== undefined && m[3].trim()) {
         if (!'+-*/(),%'.includes(m[3])) throw new Error(`"${m[3]}" is not allowed`);
@@ -114,7 +128,7 @@
     const errors = [];
     const balances = COMPONENTS.filter((c) => isBalance(formulas[c.key]));
     if (balances.length > 1) errors.push('Only one component can be BALANCE.');
-    const vars = { GROSS: 50000, CTC: 720000, MCTC: 60000 };
+    const vars = { GROSS: 50000, CTC: 60000, MCTC: 60000, ACTC: 720000 };
     for (const c of COMPONENTS) {
       const f = formulas[c.key];
       if (isBalance(f)) continue;
@@ -127,19 +141,24 @@
   }
 
   // Components for a given monthly gross (and annual CTC, when known).
-  function fromGross(gross, formulas, ctc) {
+  function fromGross(gross, formulas, ctc, rounding) {
+    const r = rounding || {};
     const vars = { GROSS: gross };
-    if (ctc) { vars.CTC = ctc; vars.MCTC = ctc / 12; }
+    if (ctc) { vars.CTC = ctc / 12; vars.MCTC = ctc / 12; vars.ACTC = ctc; }
     const salary = {};
     let balanceKey = null;
     for (const c of COMPONENTS) {
       const f = formulas[c.key];
       if (isBalance(f)) { balanceKey = c.key; continue; }
-      salary[c.key] = Math.max(0, Math.round(evaluate(f || '0', vars)));
+      salary[c.key] = Math.max(0, roundTo(evaluate(f || '0', vars), r.components, 1));
       vars[c.key.toUpperCase()] = salary[c.key];
     }
     const used = COMPONENTS.reduce((s, c) => s + (c.key === balanceKey ? 0 : salary[c.key]), 0);
-    if (balanceKey) salary[balanceKey] = Math.round(gross) - used;
+    if (balanceKey) {
+      const left = Math.round(gross) - used;
+      const b = r.balance || {};
+      salary[balanceKey] = !b.mode || b.mode === 'exact' ? left : roundTo(left, b.mode, Number(b.to) || 1);
+    }
     return salary;
   }
 
@@ -172,11 +191,8 @@
     const empty = (errs) => ({ salary: {}, gross: 0, employer: { pf: 0, esi: 0, gratuity: 0, total: 0 }, employee: { pf: 0, esi: 0, gratuity: 0, total: 0 }, netMonthly: 0, ctcAnnual: 0, errors: errs });
     if (errors.length) return empty(errors);
     total = Number(total) || 0;
-    if (totalType !== 'ctc') {
-      const bad = COMPONENTS.filter((c) => usesCtc(formulas[c.key]));
-      if (bad.length) return empty([`${bad.map((c) => c.label).join(', ')} use${bad.length === 1 ? 's' : ''} CTC — enter the salary as annual CTC, not monthly gross.`]);
-    }
-    const ctc = totalType === 'ctc' ? total : 0;
+    const rounding = opts.rounding;
+    let ctc = totalType === 'ctc' ? total : 0;
     let gross;
     if (totalType === 'ctc') {
       // Monthly cost rises with gross, so find the gross by halving the range.
@@ -189,9 +205,29 @@
       }
       // Nearest rupee, as payroll providers round the monthly CTC.
       gross = Math.round(lo);
-    } else gross = Math.round(total);
+    } else {
+      gross = Math.round(total);
+      // Gross given but a formula uses CTC: the CTC is gross + employer
+      // contributions, which depend on the components — settle it by repeating.
+      if (COMPONENTS.some((c) => usesCtc(formulas[c.key]))) {
+        ctc = gross * 12 * 1.1;
+        for (let k = 0; k < 50; k++) {
+          const s = safeFromGross(gross, formulas, ctc);
+          const sum = COMPONENTS.reduce((t, c) => t + (s[c.key] || 0), 0);
+          const next = (sum + employerCost(s, opts).total) * 12;
+          if (Math.abs(next - ctc) < 0.01) break;
+          ctc = next;
+        }
+      }
+    }
     let salary;
-    try { salary = fromGross(gross, formulas, ctc); } catch (e) { return empty([e.message]); }
+    try { salary = fromGross(gross, formulas, ctc, rounding); } catch (e) { return empty([e.message]); }
+    // A formula on CTC that is far too big is usually the annual CTC by mistake.
+    for (const c of COMPONENTS) {
+      if (!isBalance(formulas[c.key]) && usesCtc(formulas[c.key]) && salary[c.key] > gross) {
+        errors.push(`${c.label} comes to ₹${salary[c.key]}, more than the whole monthly gross. Components are monthly — use CTC (monthly) e.g. CTC * 50%, not ACTC (annual).`);
+      }
+    }
     const balanceKey = COMPONENTS.find((c) => isBalance(formulas[c.key]));
     if (balanceKey && salary[balanceKey.key] < 0) errors.push(`The other components add up to more than the total — ${balanceKey.label} would be ₹${salary[balanceKey.key]}.`);
     const sum = COMPONENTS.reduce((s, c) => s + (salary[c.key] || 0), 0);
@@ -201,6 +237,21 @@
     return { salary, gross: sum, employer, employee, netMonthly: sum - employee.total, ctcAnnual: (sum + employer.total) * 12, errors };
   }
   function safeFromGross(g, f, ctc) { try { return fromGross(g, f, ctc); } catch (e) { return {}; } }
+  const ROUNDING_OPTIONS = {
+    components: [{ value: 'nearest', label: 'Nearest rupee' }, { value: 'up', label: 'Always round up' }, { value: 'down', label: 'Always round down' }],
+    balance: [
+      { value: 'exact', label: 'Exact balance (no rounding)' },
+      { value: 'nearest:10', label: 'Nearest ₹10' }, { value: 'up:10', label: 'Round up to ₹10' }, { value: 'down:10', label: 'Round down to ₹10' },
+      { value: 'nearest:100', label: 'Nearest ₹100' }, { value: 'up:100', label: 'Round up to ₹100' }, { value: 'down:100', label: 'Round down to ₹100' }
+    ]
+  };
+  // 'up:10' ⇄ { mode: 'up', to: 10 }
+  const balanceFromCode = (code) => { const [mode, to] = String(code || 'exact').split(':'); return mode === 'exact' || !ROUND_MODES[mode] ? { mode: 'exact', to: 1 } : { mode, to: [1, 10, 100].includes(Number(to)) ? Number(to) : 1 }; };
+  const balanceCode = (b) => (!b || !b.mode || b.mode === 'exact' ? 'exact' : `${b.mode}:${b.to || 1}`);
+  function cleanRounding(r) {
+    r = r || {};
+    return { components: ROUND_MODES[r.components] ? r.components : 'nearest', balance: balanceFromCode(typeof r.balance === 'string' ? r.balance : balanceCode(r.balance)) };
+  }
 
   // Full picture for a fixed set of components (no formulas).
   function describe(salary, opts = {}) {
@@ -210,5 +261,5 @@
     return compute({ total, formulas, opts });
   }
 
-  return { COMPONENTS, DEFAULT_TEMPLATE, PRESETS, usesCtc, evaluate, validateTemplate, compute, describe, isBalance };
+  return { COMPONENTS, DEFAULT_TEMPLATE, PRESETS, ROUNDING_OPTIONS, cleanRounding, balanceCode, usesCtc, evaluate, validateTemplate, compute, describe, isBalance };
 }));

@@ -310,7 +310,7 @@ const COMPANY_DEFAULTS = {
   pfIncludeAllowances: false, labourCodeWageRule: false,
   ptState: 'NONE', ptCustomSlabs: '', lwfEmployee: 0, lwfEmployer: 0, lwfMonths: '6,12',
   weeklyOffs: [0], leaveTypes: DEFAULT_LEAVE_TYPES, letterTemplates: {},
-  salaryTemplate: SalaryCalc.DEFAULT_TEMPLATE, ctcIncludesGratuity: false, docCc: '', email: '', phone: '',
+  salaryTemplate: SalaryCalc.DEFAULT_TEMPLATE, salaryRounding: SalaryCalc.cleanRounding(), ctcIncludesGratuity: false, docCc: '', email: '', phone: '',
   signatory: '', signatoryTitle: 'HR Manager'
 };
 
@@ -335,6 +335,7 @@ function cleanCompany(body) {
     if (errs.length) throw bad(`Salary formulas: ${errs.join(' ')}`);
     c.salaryTemplate = t;
   }
+  if ('salaryRounding' in c) c.salaryRounding = SalaryCalc.cleanRounding(c.salaryRounding);
   if ('docCc' in c) c.docCc = cleanEmails(c.docCc, 'CC');
   if (c.leaveTypes) {
     if (!Array.isArray(c.leaveTypes)) throw bad('leaveTypes must be a list.');
@@ -564,6 +565,7 @@ async function salaryOpts(company, emp, effectiveFrom) {
     pfCeiling: L.pfCeiling, esiCeiling: L.esiCeiling, esiErRate: L.esiErRate, esiEeRate: L.esiEeRate,
     pfApplicable: emp.pfApplicable !== false, esiApplicable: emp.esiApplicable !== false, pfOnActual: !!emp.pfOnActual || company.pfRestrictToCeiling === false,
     ctcIncludesGratuity: !!company.ctcIncludesGratuity,
+    rounding: SalaryCalc.cleanRounding(company.salaryRounding),
     recurringDeductions: engine.recurringDeductionsOf(emp)
   };
 }
@@ -579,6 +581,8 @@ async function buildRevision(req, emp, body) {
   for (const c of SalaryCalc.COMPONENTS) formulas[c.key] = String((body.formulas || {})[c.key] ?? template[c.key]).trim() || '0';
   let salary, gross, ctcAnnual;
   const opts = await salaryOpts(req.company, emp, effectiveFrom);
+  // Rounding chosen for this salary, else the company's.
+  if (body.rounding) opts.rounding = SalaryCalc.cleanRounding(body.rounding);
   if (mode === 'manual') {
     salary = {};
     for (const c of SalaryCalc.COMPONENTS) salary[c.key] = Math.max(0, Math.round(Number((body.salary || {})[c.key]) || 0));
@@ -596,6 +600,7 @@ async function buildRevision(req, emp, body) {
   return {
     id: store.newId(), effectiveFrom, mode, totalType, total: mode === 'manual' ? gross : Number(body.total),
     formulas: mode === 'formula' && differsFromTemplate ? formulas : null,
+    rounding: mode === 'formula' ? opts.rounding : null,
     salary, gross, ctcAnnual, note: String(body.note || '').slice(0, 300),
     by: req.user.name, at: store.now()
   };
@@ -663,7 +668,9 @@ scoped.post('/salary/preview', wrap(async (req, res) => {
   const b = req.body || {};
   const emp = b.employeeId ? await store.get('employees', b.employeeId) : {};
   const template = { ...SalaryCalc.DEFAULT_TEMPLATE, ...(req.company.salaryTemplate || {}), ...(b.formulas || {}) };
-  res.json(SalaryCalc.compute({ total: b.total, totalType: b.totalType, formulas: template, opts: await salaryOpts(req.company, emp || {}, b.effectiveFrom) }));
+  const opts = await salaryOpts(req.company, emp || {}, b.effectiveFrom);
+  if (b.rounding) opts.rounding = SalaryCalc.cleanRounding(b.rounding);
+  res.json(SalaryCalc.compute({ total: b.total, totalType: b.totalType, formulas: template, opts }));
 }));
 
 scoped.put('/employees/:id', wrap(async (req, res) => {

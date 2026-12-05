@@ -154,8 +154,8 @@ test('CTC-based structure, gratuity paid & recovered, fixed deductions (matches 
   assert.equal(c.salary.special, 25333);
   assert.equal(c.gross, 188667);
   assert.equal(c.employer.pf, 3000);
-  // CTC formulas need a CTC.
-  assert.match(S.compute({ total: 50000, formulas: S.PRESETS.ctcBased.formulas }).errors[0], /CTC/);
+  // CTC formulas also work from a monthly gross.
+  assert.deepEqual(S.compute({ total: 50000, formulas: S.PRESETS.ctcBased.formulas }).errors, []);
 
   const r = e.computeEmployeePay(emp({ salary: c.salary, recurringDeductions: [{ label: 'Health insurance', amount: 396 }], tdsMonthly: 20910 }), { ...company, ptState: 'KA' }, '2026-10', {});
   assert.equal(r.gross, 188667);
@@ -169,4 +169,29 @@ test('CTC-based structure, gratuity paid & recovered, fixed deductions (matches 
   assert.equal(r.ctcMonthly, 191667);
   // A figure typed in the run still wins over the fixed TDS.
   assert.equal(e.computeEmployeePay(emp({ salary: c.salary, tdsMonthly: 20910 }), company, '2026-10', { tdsOverride: 100 }).deductions.tds, 100);
+});
+
+test('Basic as % of CTC works from annual CTC or monthly gross; rounding options', () => {
+  const S = require('../public/salary.js');
+  const o = { pfCeiling: 25000, esiCeiling: 21000 };
+  const f = S.PRESETS.ctcBased.formulas;
+  assert.equal(f.basic, 'CTC * 50%');
+  assert.equal(S.compute({ total: 2300000, totalType: 'ctc', formulas: { ...f, basic: '50% of CTC' }, opts: o }).salary.basic, 95833);
+  assert.equal(S.compute({ total: 2300000, totalType: 'ctc', formulas: { ...f, basic: 'MCTC * 50%' }, opts: o }).salary.basic, 95833);
+  // Monthly gross entered: CTC is worked out, Basic still 50% of it.
+  const g = S.compute({ total: 188667, totalType: 'gross', formulas: f, opts: o });
+  assert.deepEqual(g.errors, []);
+  assert.ok(Math.abs(g.salary.basic - 95833) <= 1);
+  assert.equal(g.gross, 188667);
+  // Annual CTC by mistake → a clear message.
+  assert.match(S.compute({ total: 2300000, totalType: 'ctc', formulas: { ...f, basic: 'ACTC * 50%' }, opts: o }).errors[0], /monthly/);
+  // Special allowance rounded down to ₹100; components rounded up.
+  const d = S.compute({ total: 2300000, totalType: 'ctc', formulas: f, opts: { ...o, rounding: S.cleanRounding({ balance: 'down:100' }) } });
+  assert.equal(d.salary.special, 25300);
+  const u = S.compute({ total: 2300000, totalType: 'ctc', formulas: f, opts: { ...o, rounding: S.cleanRounding({ components: 'up', balance: 'up:10' }) } });
+  assert.equal(u.salary.basic, 95834);
+  assert.equal(u.salary.special % 10, 0);
+  assert.equal(S.evaluate('ROUNDUP(25333.2, -2)', {}), 25400);
+  assert.equal(S.evaluate('ROUNDDOWN(25339, -1)', {}), 25330);
+  assert.deepEqual(S.cleanRounding({ components: 'x', balance: 'sideways:7' }), { components: 'nearest', balance: { mode: 'exact', to: 1 } });
 });
