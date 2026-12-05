@@ -5,7 +5,7 @@
 //   special: BALANCE        (whatever is left of the total)
 // Names usable in formulas: GROSS (monthly gross), CTC (annual CTC), and the
 // components listed ABOVE the one being calculated (BASIC, DA, HRA,
-// CONVEYANCE, MEDICAL, SPECIAL, OTHER). Functions: MIN, MAX, ROUND.
+// CONVEYANCE, MEDICAL, LTA, SPECIAL, OTHER). Functions: MIN, MAX, ROUND.
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
   else root.SalaryCalc = factory();
@@ -16,10 +16,11 @@
     { key: 'hra', label: 'HRA' },
     { key: 'conveyance', label: 'Conveyance' },
     { key: 'medical', label: 'Medical Allowance' },
+    { key: 'lta', label: 'Leave Travel Allowance (LTA)' },
     { key: 'special', label: 'Special Allowance' },
     { key: 'other', label: 'Other Allowance' }
   ];
-  const DEFAULT_TEMPLATE = { basic: 'GROSS * 50%', da: '0', hra: 'BASIC * 40%', conveyance: '0', medical: '0', special: 'BALANCE', other: '0' };
+  const DEFAULT_TEMPLATE = { basic: 'GROSS * 50%', da: '0', hra: 'BASIC * 40%', conveyance: '0', medical: '0', lta: 'BASIC * 15.625%', special: 'BALANCE', other: '0' };
   const FUNCS = { MIN: Math.min, MAX: Math.max, ROUND: (x, d) => { const f = 10 ** (d || 0); return Math.round(x * f) / f; } };
 
   function tokenize(src) {
@@ -133,13 +134,22 @@
     return { pf, esi, gratuity, total: pf + esi + gratuity };
   }
 
+  // What the employee pays from gross (PT and TDS depend on state/tax and are left out).
+  function employeeShare(salary, opts) {
+    const gross = COMPONENTS.reduce((s, c) => s + (salary[c.key] || 0), 0);
+    const pfWages = (salary.basic || 0) + (salary.da || 0);
+    const pf = opts.pfApplicable === false ? 0 : Math.round((opts.pfOnActual ? pfWages : Math.min(pfWages, opts.pfCeiling || 15000)) * 0.12);
+    const esi = opts.esiApplicable !== false && gross <= (opts.esiCeiling || 21000) ? Math.ceil(gross * (opts.esiEeRate || 0.75) / 100) : 0;
+    return { pf, esi, total: pf + esi };
+  }
+
   /**
    * total: monthly gross (totalType 'gross') or annual CTC (totalType 'ctc').
    * Returns { salary, gross, employer, ctcAnnual, errors }.
    */
   function compute({ total, totalType = 'gross', formulas = DEFAULT_TEMPLATE, opts = {} }) {
     const errors = validateTemplate(formulas);
-    if (errors.length) return { salary: {}, gross: 0, employer: { pf: 0, esi: 0, gratuity: 0, total: 0 }, ctcAnnual: 0, errors };
+    if (errors.length) return { salary: {}, gross: 0, employer: { pf: 0, esi: 0, gratuity: 0, total: 0 }, employee: { pf: 0, esi: 0, total: 0 }, netMonthly: 0, ctcAnnual: 0, errors };
     total = Number(total) || 0;
     let gross;
     if (totalType === 'ctc') {
@@ -160,9 +170,18 @@
     const sum = COMPONENTS.reduce((s, c) => s + (salary[c.key] || 0), 0);
     if (!balanceKey && totalType === 'gross' && sum !== gross) errors.push(`Components add up to ₹${sum}, not the total ₹${gross}. Set one component to BALANCE.`);
     const employer = employerCost(salary, opts);
-    return { salary, gross: sum, employer, ctcAnnual: (sum + employer.total) * 12, errors };
+    const employee = employeeShare(salary, opts);
+    return { salary, gross: sum, employer, employee, netMonthly: sum - employee.total, ctcAnnual: (sum + employer.total) * 12, errors };
   }
   function safeFromGross(g, f) { try { return fromGross(g, f); } catch (e) { return {}; } }
 
-  return { COMPONENTS, DEFAULT_TEMPLATE, evaluate, validateTemplate, compute, isBalance };
+  // Full picture for a fixed set of components (no formulas).
+  function describe(salary, opts = {}) {
+    const formulas = {};
+    for (const c of COMPONENTS) formulas[c.key] = String(Math.round(Number(salary[c.key]) || 0));
+    const total = COMPONENTS.reduce((s, c) => s + (Number(formulas[c.key]) || 0), 0);
+    return compute({ total, formulas, opts });
+  }
+
+  return { COMPONENTS, DEFAULT_TEMPLATE, evaluate, validateTemplate, compute, describe, isBalance };
 }));

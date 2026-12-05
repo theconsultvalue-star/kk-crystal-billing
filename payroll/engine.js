@@ -45,6 +45,7 @@ const FIXED_COMPONENTS = [
   { key: 'hra', label: 'HRA' },
   { key: 'conveyance', label: 'Conveyance' },
   { key: 'medical', label: 'Medical Allowance' },
+  { key: 'lta', label: 'Leave Travel Allowance (LTA)' },
   { key: 'special', label: 'Special Allowance' },
   { key: 'other', label: 'Other Allowance' }
 ];
@@ -253,7 +254,7 @@ function computeEmployeePay(emp, company, month, input = {}, limits = limitsFor(
   if (company.pfIncludeAllowances) {
     // Allowances paid universally (excluding HRA) treated as PF wages —
     // Vivekananda Vidyamandir (SC, 2019).
-    pfWages += earnings.conveyance + earnings.medical + earnings.special + earnings.other + earnings.arrearsOther;
+    pfWages += earnings.conveyance + earnings.medical + earnings.lta + earnings.special + earnings.other + earnings.arrearsOther;
   }
   if (company.labourCodeWageRule) {
     // Code on Wages: excluded components above 50% of total remuneration are

@@ -1,6 +1,7 @@
 // PDF output: payslips, HR letters and Full & Final statements.
 const PDFDocument = require('pdfkit');
 const { FIXED_COMPONENTS, VARIABLE_EARNINGS } = require('./engine');
+const SalaryCalc = require('./public/salary.js');
 
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 const monthLabel = (m) => { const [y, mm] = m.split('-'); return `${MONTHS[Number(mm) - 1]} ${y}`; };
@@ -76,7 +77,11 @@ function drawPayslip(doc, company, run, row) {
   y += 24;
 
   // Earnings / deductions table
-  const earnings = [...FIXED_COMPONENTS, ...VARIABLE_EARNINGS].map((c) => [c.label, x.earnings[c.key]]).filter(([, v]) => v);
+  // Reimbursements are not salary: shown in their own section and added at the end.
+  const reimb = x.earnings.reimbursement || 0;
+  const salaryGross = x.gross - reimb;
+  const netSalary = x.net - reimb;
+  const earnings = [...FIXED_COMPONENTS, ...VARIABLE_EARNINGS].filter((c) => c.key !== 'reimbursement').map((c) => [c.label, x.earnings[c.key]]).filter(([, v]) => v);
   const ded = [
     ['Provident Fund', x.deductions.pf], ['Voluntary PF', x.deductions.vpf], ['ESI', x.deductions.esi],
     ['Professional Tax', x.deductions.pt], ['Labour Welfare Fund', x.deductions.lwf], ['Income Tax (TDS)', x.deductions.tds],
@@ -98,23 +103,61 @@ function drawPayslip(doc, company, run, row) {
   }
   doc.rect(left, y, width, lh).fill('#eef1f6');
   doc.fillColor('#111').font('Helvetica-Bold');
-  doc.text('Gross Earnings', left + 6, y + 4); doc.text(inr(x.gross), left + colW - 90, y + 4, { width: 84, align: 'right' });
+  doc.text('Gross Earnings', left + 6, y + 4); doc.text(inr(salaryGross), left + colW - 90, y + 4, { width: 84, align: 'right' });
   doc.text('Total Deductions', left + colW + 6, y + 4); doc.text(inr(x.totalDeductions), left + width - 90, y + 4, { width: 84, align: 'right' });
   const tableTop = y - lh * (rowsN + 1);
   doc.rect(left, tableTop, width, lh * (rowsN + 2)).strokeColor('#bbb').stroke();
   doc.moveTo(left + colW, tableTop).lineTo(left + colW, y + lh).stroke();
   y += lh + 12;
 
-  doc.fontSize(11).text(`Net Pay: Rs ${inr(x.net)}`, left, y);
-  doc.font('Helvetica').fontSize(8.5).fillColor('#444').text(amountInWords(x.net), left, y + 15);
-  y += 36;
+  // A simple two-column band: label left, amount right.
+  const band = (label, amount, { bold, shade, size = 9 } = {}) => {
+    if (shade) doc.rect(left, y, width, lh).fill(shade);
+    doc.fillColor('#111').font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(size);
+    doc.text(label, left + 6, y + 4, { width: width - 120 });
+    doc.text(inr(amount), left + width - 110, y + 4, { width: 104, align: 'right' });
+    y += lh;
+  };
+  band('Net Salary (Gross Earnings - Total Deductions)', netSalary, { bold: true, size: 10 });
+  doc.rect(left, y - lh, width, lh).strokeColor('#bbb').stroke();
+  y += 8;
 
+  if (reimb) {
+    const items = row.claims && row.claims.length ? row.claims : [{ label: 'Expense reimbursement', amount: reimb }];
+    const top = y;
+    doc.rect(left, y, width, lh).fill('#eef1f6');
+    doc.fillColor('#111').font('Helvetica-Bold').fontSize(8.5).text('Reimbursements (not part of salary; not taxed or deducted)', left + 6, y + 4);
+    doc.text('Amount (Rs)', left + width - 110, y + 4, { width: 104, align: 'right' });
+    y += lh;
+    doc.font('Helvetica');
+    for (const it of items) band(it.label, it.amount, { size: 8.5 });
+    band('Total Reimbursements', reimb, { bold: true, shade: '#eef1f6', size: 8.5 });
+    doc.rect(left, top, width, y - top).strokeColor('#bbb').stroke();
+    y += 8;
+  }
+  doc.rect(left, y, width, 22).fill('#dfe7f5');
+  doc.fillColor('#111').font('Helvetica-Bold').fontSize(11).text(reimb ? 'GRAND TOTAL (Net Salary + Reimbursements)' : 'NET PAY', left + 6, y + 6);
+  doc.text(`Rs ${inr(x.net)}`, left + width - 160, y + 6, { width: 154, align: 'right' });
+  y += 26;
+  doc.font('Helvetica').fontSize(8.5).fillColor('#444').text(amountInWords(x.net), left, y);
+  y += 18;
+
+  // Employer contributions are part of CTC, paid to PF/ESI, not to the employee.
   const er = [
-    x.pf.applicable && `Employer PF: EPS Rs ${inr(x.pf.eps)}, EPF Rs ${inr(x.pf.employerEpf)}, EDLI Rs ${inr(x.pf.edli)}`,
-    x.esi.applicable && `Employer ESI: Rs ${inr(x.esi.employer)}`,
-    x.lwf.employer && `Employer LWF: Rs ${inr(x.lwf.employer)}`
+    x.pf.applicable && ['PF — employer share (EPS + EPF)', x.pf.eps + x.pf.employerEpf],
+    x.pf.applicable && x.pf.edli && ['EDLI', x.pf.edli],
+    x.esi.applicable && ['ESI — employer share', x.esi.employer],
+    x.lwf.employer && ['LWF — employer share', x.lwf.employer]
   ].filter(Boolean);
-  if (er.length) { doc.fontSize(8).fillColor('#555').text(`Employer contributions (not deducted from pay) — ${er.join(' | ')}`, left, y, { width }); y = doc.y + 6; }
+  if (er.length) {
+    doc.fillColor('#555').font('Helvetica-Bold').fontSize(8).text('Employer contributions (part of CTC, paid to PF / ESI — not deducted from pay)', left, y);
+    y += 12;
+    doc.font('Helvetica');
+    for (const [k, v] of er) { doc.text(k, left + 6, y, { width: 260 }); doc.text(inr(v), left + 270, y, { width: 80, align: 'right' }); y += 11; }
+    doc.font('Helvetica-Bold').text('Cost to company this month (Gross Earnings + employer contributions)', left + 6, y, { width: 260 });
+    doc.text(inr(x.employerCost - reimb), left + 270, y, { width: 80, align: 'right' });
+    y = doc.y + 6;
+  }
   doc.fontSize(7.5).fillColor('#888').text('This is a computer-generated payslip and does not require a signature.', left, y + 10, { width, align: 'center' });
 }
 
@@ -315,7 +358,7 @@ function fillTemplate(text, vars) {
   return String(text).replace(/\{\{\s*(\w+)\s*\}\}/g, (m, k) => (k in vars ? vars[k] : m));
 }
 
-async function letterPdf(company, emp, type) {
+async function letterPdf(company, emp, type, salaryOpts = {}) {
   const tpl = (company.letterTemplates && company.letterTemplates[type]) || DEFAULT_TEMPLATES[type];
   if (!tpl) throw new Error('Unknown letter type');
   const doc = new PDFDocument({ size: 'A4', margin: 56 });
@@ -324,19 +367,31 @@ async function letterPdf(company, emp, type) {
   if (type === 'offer' || type === 'appointment') {
     doc.addPage();
     companyHeader(doc, company, 'Annexure — Salary Structure');
-    doc.fontSize(10);
-    let total = 0;
-    FIXED_COMPONENTS.forEach((c) => {
-      const v = Number((emp.salary || {})[c.key] || 0);
-      if (!v) return;
-      total += v;
+    const s = SalaryCalc.describe(emp.salary || {}, salaryOpts);
+    const line = (label, m, bold, indent) => {
       const y = doc.y;
-      doc.text(c.label, 80, y); doc.text(inr(v), 260, y, { width: 100, align: 'right' }); doc.text(inr(v * 12), 380, y, { width: 100, align: 'right' });
-      doc.moveDown(0.4);
-    });
-    const y = doc.y + 4;
-    doc.font('Helvetica-Bold').text('Monthly / Annual Gross', 80, y); doc.text(inr(total), 260, y, { width: 100, align: 'right' }); doc.text(inr(total * 12), 380, y, { width: 100, align: 'right' });
-    doc.moveDown(1).font('Helvetica').fontSize(8.5).fillColor('#555').text('Statutory deductions (PF, ESI, Professional Tax, TDS) apply as per law. Employer PF/ESI contributions are over and above gross where applicable.', 80);
+      doc.font(bold ? 'Helvetica-Bold' : 'Helvetica').text(label, indent ? 92 : 80, y, { width: 170 });
+      doc.text(inr(m), 260, y, { width: 100, align: 'right' }); doc.text(inr(m * 12), 380, y, { width: 100, align: 'right' });
+      doc.moveDown(0.35);
+    };
+    const head = (label) => { doc.moveDown(0.3).font('Helvetica-Bold').fillColor('#555').fontSize(9).text(label, 80); doc.fillColor('#111').fontSize(10).moveDown(0.2); };
+    doc.fontSize(10).font('Helvetica-Bold');
+    let y = doc.y;
+    doc.text('Component', 80, y); doc.text('Monthly (Rs)', 260, y, { width: 100, align: 'right' }); doc.text('Annual (Rs)', 380, y, { width: 100, align: 'right' });
+    doc.moveDown(0.5);
+    head('Earnings');
+    FIXED_COMPONENTS.forEach((c) => { const v = Number((emp.salary || {})[c.key] || 0); if (v) line(c.label, v, false, true); });
+    line('Gross Salary', s.gross, true);
+    head('Employer contributions (part of CTC)');
+    line('PF — employer share (12%)', s.employer.pf, false, true);
+    if (s.employer.esi) line('ESI — employer share', s.employer.esi, false, true);
+    if (s.employer.gratuity) line('Gratuity', s.employer.gratuity, false, true);
+    line('Cost to Company (CTC)', s.gross + s.employer.total, true);
+    head('Deductions from salary');
+    line('PF — employee share (12%)', s.employee.pf, false, true);
+    if (s.employee.esi) line('ESI — employee share (0.75%)', s.employee.esi, false, true);
+    line('Take-home before Professional Tax / TDS', s.netMonthly, true);
+    doc.moveDown(1).font('Helvetica').fontSize(8.5).fillColor('#555').text('Professional Tax and income tax (TDS) are deducted as applicable under law. PF and ESI follow the statutory wage ceilings in force.', 80);
   }
   return collect(doc);
 }

@@ -547,8 +547,8 @@ const today = () => new Date().toISOString().slice(0, 10);
 async function salaryOpts(company, emp, effectiveFrom) {
   const L = await limitsForMonth((effectiveFrom || today()).slice(0, 7));
   return {
-    pfCeiling: company.pfRestrictToCeiling === false ? Infinity : L.pfCeiling, esiCeiling: L.esiCeiling, esiErRate: L.esiErRate,
-    pfApplicable: emp.pfApplicable !== false, esiApplicable: emp.esiApplicable !== false, pfOnActual: !!emp.pfOnActual,
+    pfCeiling: L.pfCeiling, esiCeiling: L.esiCeiling, esiErRate: L.esiErRate, esiEeRate: L.esiEeRate,
+    pfApplicable: emp.pfApplicable !== false, esiApplicable: emp.esiApplicable !== false, pfOnActual: !!emp.pfOnActual || company.pfRestrictToCeiling === false,
     ctcIncludesGratuity: !!company.ctcIncludesGratuity
   };
 }
@@ -1272,7 +1272,7 @@ function salaryArrears(emp, company, month, finalizedRuns) {
     const fresh = engine.computeEmployeePay(emp, company, F.month, { lopDays: old.result.lopDays }).earnings;
     const was = old.result.earnings;
     const bd = (x) => (x.basic || 0) + (x.da || 0);
-    const oth = (x) => (x.hra || 0) + (x.conveyance || 0) + (x.medical || 0) + (x.special || 0) + (x.other || 0);
+    const oth = (x) => engine.FIXED_COMPONENTS.filter((c) => c.key !== 'basic' && c.key !== 'da').reduce((s, c) => s + (x[c.key] || 0), 0);
     let basicDa = bd(fresh) - bd(was), other = oth(fresh) - oth(was);
     // Less arrears for that month already paid in later payrolls.
     for (const G of finalizedRuns) {
@@ -1409,7 +1409,16 @@ scoped.get('/runs/:rid/export/:file', wrap(async (req, res) => {
 
 scoped.get('/runs/:rid/payslips.pdf', wrap(async (req, res) => {
   const run = await runForExport(req);
-  const rows = req.query.employee ? run.rows.filter((r) => r.employeeId === req.query.employee) : run.rows;
+  const picked = req.query.employee ? run.rows.filter((r) => r.employeeId === req.query.employee) : run.rows;
+  // Each claim paid with this salary appears on the payslip.
+  const claims = new Map((await store.list('claims', (c) => c.companyId === req.company.id)).map((c) => [c.id, c]));
+  const rows = picked.map((r) => ({ ...r, claims: (r.claimIds || []).map((id) => claims.get(id)).filter(Boolean)
+    .map((c) => ({ label: `${c.claimNo} · ${expenses.categoryOf(c.category).label}${c.merchant ? ` · ${c.merchant}` : ''} (${String(c.expenseDate || '').split('-').reverse().join('-')})`, amount: Number(c.amount) })) }));
+  // Claim amounts carry paise; payroll pays whole rupees, so balance the last line.
+  for (const r of rows) {
+    const diff = (r.result.earnings.reimbursement || 0) - r.claims.reduce((s, c) => s + c.amount, 0);
+    if (r.claims.length && Math.abs(diff) > 0.001) r.claims.push({ label: 'Rounding off', amount: Math.round(diff * 100) / 100 });
+  }
   const buf = await pdf.payslipsPdf(req.company, run, rows);
   const name = rows.length === 1 ? `Payslip_${rows[0].emp.code}_${run.month}.pdf` : `${fileBase(req.company, run, 'Payslips')}.pdf`;
   res.type('application/pdf').set('Content-Disposition', `inline; filename="${name}"`).send(buf);
@@ -1420,7 +1429,7 @@ scoped.get('/letters/:type/:eid.pdf', wrap(async (req, res) => {
   const emp = await store.get('employees', req.params.eid);
   if (!emp || emp.companyId !== req.company.id) throw notFound();
   if (!pdf.DEFAULT_TEMPLATES[req.params.type]) throw notFound('Unknown letter');
-  const buf = await pdf.letterPdf(req.company, applyCurrentSalary(emp), req.params.type);
+  const buf = await pdf.letterPdf(req.company, applyCurrentSalary(emp), req.params.type, await salaryOpts(req.company, emp));
   res.type('application/pdf').set('Content-Disposition', `inline; filename="${req.params.type}_${emp.code}.pdf"`).send(buf);
 }));
 
@@ -1495,7 +1504,7 @@ scoped.post('/employees/:eid/documents/send', wrap(async (req, res) => {
     if (key === 'fnf') {
       const r = await computeFnf({ ...req, params: { ...req.params }, query: {}, body: b.fnf || {} });
       buffer = await pdf.fnfPdf(req.company, r.emp, r.result, r.lwd);
-    } else buffer = await pdf.letterPdf(req.company, emp, key);
+    } else buffer = await pdf.letterPdf(req.company, emp, key, await salaryOpts(req.company, emp));
     const title = docTitle(req.company, key);
     const name = `${title.replace(/[^A-Za-z0-9]+/g, '_').replace(/^_|_$/g, '')}_${emp.code}.pdf`;
     files.push({ key, title, name, buffer, fileId: await store.putFile('application/pdf', buffer) });

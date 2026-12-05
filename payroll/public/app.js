@@ -115,17 +115,23 @@ function modal({ title, body, actions = [], left = [], narrow, readOnly }) {
     actions = actions.filter((a) => a.keepReadOnly); left = [];
   }
   const root = document.getElementById('modal-root');
+  // Never lose typed work by accident: clicking outside does nothing, and once
+  // something has been typed, Esc / × / Cancel ask before discarding it.
+  let dirty = false;
+  body.addEventListener('input', () => { dirty = true; });
+  body.addEventListener('change', () => { dirty = true; });
   const close = () => { backdrop.remove(); document.removeEventListener('keydown', esc); };
-  const esc = (e) => { if (e.key === 'Escape') close(); };
+  const tryClose = () => { if (!dirty || readOnly || window.confirm('Discard what you have entered?')) close(); };
+  const esc = (e) => { if (e.key === 'Escape' && root.lastElementChild === backdrop) tryClose(); };
   const btn = (a) => h('button', { class: a.cls || '', onclick: async (e) => {
     const b = e.currentTarget; b.disabled = true;
     try { if ((await a.onClick(close)) !== false && a.close !== false) close(); } catch (err) { fail(err); } finally { b.disabled = false; }
   } }, a.label);
-  const backdrop = h('div', { class: 'modal-backdrop', onmousedown: (e) => { if (e.target === backdrop) close(); } },
+  const backdrop = h('div', { class: 'modal-backdrop' },
     h('div', { class: `modal${narrow ? ' narrow' : ''}` },
-      h('div', { class: 'modal-head' }, h('h2', {}, title), h('button', { class: 'x', onclick: close, 'aria-label': 'Close' }, '×')),
+      h('div', { class: 'modal-head' }, h('h2', {}, title), h('button', { class: 'x', onclick: tryClose, 'aria-label': 'Close' }, '×')),
       h('div', { class: 'modal-body' }, body),
-      h('div', { class: 'modal-foot' }, left.map(btn), h('div', { class: 'right' }, h('button', { onclick: close }, actions.length ? 'Cancel' : 'Close'), actions.map(btn)))));
+      h('div', { class: 'modal-foot' }, left.map(btn), h('div', { class: 'right' }, h('button', { onclick: tryClose }, actions.length ? 'Cancel' : 'Close'), actions.map(btn)))));
   root.appendChild(backdrop);
   document.addEventListener('keydown', esc);
   const first = backdrop.querySelector('input, select, textarea');
@@ -290,7 +296,7 @@ PAGES.company = async () => {
   const sampleIn = h('input', { type: 'number', value: 40000, style: 'width:140px' });
   const sampleOut = h('div');
   const readTpl = () => { const v = tplForm.read(); const t = {}; for (const x of state.meta.fixedComponents) t[x.key] = v[x.key]; return { t, g: v.ctcIncludesGratuity }; };
-  const drawSample = () => { const { t, g } = readTpl(); sampleOut.replaceChildren(salaryBreakup(window.SalaryCalc.compute({ total: sampleIn.value, formulas: t, opts: { pfCeiling: 25000, ctcIncludesGratuity: g } }))); };
+  const drawSample = () => { const { t, g } = readTpl(); sampleOut.replaceChildren(salaryBreakup(window.SalaryCalc.compute({ total: sampleIn.value, formulas: t, opts: { pfCeiling: 25000, pfOnActual: c.pfRestrictToCeiling === false, ctcIncludesGratuity: g } }))); };
   tplForm.node.addEventListener('input', drawSample); sampleIn.addEventListener('input', drawSample); setTimeout(drawSample);
   const docSettings = form([
     { key: 'email', label: 'HR email (replies go here)', type: 'email' },
@@ -426,13 +432,13 @@ function employeeModal(emp) {
   let salaryNode;
   if (isNew) {
     if (canSalary()) {
-      newSalary = salaryEditor({ template: { ...state.meta.defaultSalaryTemplate, ...(c.salaryTemplate || {}) }, opts: { pfCeiling: 25000, esiCeiling: 21000, ctcIncludesGratuity: !!c.ctcIncludesGratuity } });
+      newSalary = salaryEditor({ template: { ...state.meta.defaultSalaryTemplate, ...(c.salaryTemplate || {}) }, opts: empCalc(emp, { pfOnActual: c.pfRestrictToCeiling === false, ctcIncludesGratuity: !!c.ctcIncludesGratuity }) });
       salaryNode = h('div', {}, h('p', { class: 'help' }, 'Applies from the date of joining. Later changes are made as revisions with an effective date.'), newSalary.node);
     } else salaryNode = h('p', { class: 'help' }, 'Salary is set by a login with salary rights (master, or staff given the right in Users & Logins) after the employee is added.');
   } else {
     const g = monthlyGross(emp);
     salaryNode = h('div', {},
-      g ? salaryBreakup({ salary: emp.salary || {}, gross: g, ctcAnnual: emp.ctcAnnual || 0, employer: null }, { noCtc: !emp.ctcAnnual }) : h('p', { class: 'help' }, 'No salary set yet.'),
+      g ? salaryBreakup({ salary: emp.salary || {} }, { calc: empCalc(emp, { ctcIncludesGratuity: !!c.ctcIncludesGratuity }) }) : h('p', { class: 'help' }, 'No salary set yet.'),
       h('button', { class: 'btn-sm', type: 'button', style: 'margin-top:8px', onclick: () => salaryModal(emp, () => { document.querySelectorAll('.modal-backdrop').forEach((m) => m.remove()); render(); }) },
         canSalary() ? (g ? 'Revise salary / history…' : 'Set salary…') : 'Salary history…'));
   }
@@ -574,24 +580,27 @@ const INPUT_COLS = [
 function rowDetail(run, row) {
   const x = row.result;
   const line = (k, v) => [h('div', {}, k), h('div', {}, inr(v))];
-  const earn = [...state.meta.fixedComponents, ...state.meta.variableEarnings].filter((c) => x.earnings[c.key]).flatMap((c) => line(c.label, x.earnings[c.key]));
+  const reimb = x.earnings.reimbursement || 0;
+  const earn = [...state.meta.fixedComponents, ...state.meta.variableEarnings].filter((c) => c.key !== 'reimbursement' && x.earnings[c.key]).flatMap((c) => line(c.label, x.earnings[c.key]));
   modal({
     title: `${row.emp.name} — ${monthLabel(run.month)}`,
     body: h('div', {},
       x.warnings.length ? h('div', { class: 'notice' }, x.warnings.join(' ')) : null,
       h('p', { class: 'muted' }, `Days in month ${x.daysInMonth} · On rolls ${x.onRollsDays} · LOP ${x.lopDays} · Paid ${x.paidDays}`),
       h('div', { class: 'grid two' },
-        h('div', {}, h('h3', {}, 'Earnings'), h('div', { class: 'kv' }, earn, h('div', { class: 'total' }, 'Gross'), h('div', { class: 'total' }, inr(x.gross)))),
+        h('div', {}, h('h3', {}, 'Earnings'), h('div', { class: 'kv' }, earn, h('div', { class: 'total' }, 'Gross'), h('div', { class: 'total' }, inr(x.gross - reimb)))),
         h('div', {}, h('h3', {}, 'Deductions'), h('div', { class: 'kv' },
           line('PF (12%)', x.deductions.pf), line('VPF', x.deductions.vpf), line('ESI (0.75%)', x.deductions.esi), line(`Prof. Tax (${x.ptState})`, x.deductions.pt),
           line('LWF', x.deductions.lwf), line(`TDS (estimate ${inr(x.tdsEstimate)})`, x.deductions.tds), line('Loan / advance', x.deductions.loan), line('Other', x.deductions.other),
-          h('div', { class: 'total' }, 'Net pay'), h('div', { class: 'total' }, inr(x.net)))),
+          h('div', { class: 'total' }, 'Net salary'), h('div', { class: 'total' }, inr(x.net - reimb)),
+          reimb ? [h('div', {}, 'Reimbursements'), h('div', {}, inr(reimb))] : null,
+          reimb ? [h('div', { class: 'total' }, 'Grand total'), h('div', { class: 'total' }, inr(x.net))] : null)),
         h('div', {}, h('h3', {}, 'PF'), h('div', { class: 'kv' },
           line('PF wages (actual)', x.pf.wages), line('EPF wages', x.pf.epfWages), line('EPS wages', x.pf.epsWages), line('EDLI wages', x.pf.edliWages),
-          line('Employer EPS (8.33%)', x.pf.eps), line('Employer EPF (3.67%)', x.pf.employerEpf), line('EDLI (0.5%)', x.pf.edli))),
+          line('Employee PF (12%)', x.deductions.pf), line('Employer EPS (8.33%)', x.pf.eps), line('Employer EPF (3.67%)', x.pf.employerEpf), line('EDLI (0.5%)', x.pf.edli))),
         h('div', {}, h('h3', {}, 'ESI & employer cost'), h('div', { class: 'kv' },
           line('ESI wages', x.esi.wages), line('Employer ESI (3.25%)', x.esi.employer), line('Employer LWF', x.lwf.employer),
-          h('div', { class: 'total' }, 'Cost to company'), h('div', { class: 'total' }, inr(x.employerCost)))))),
+          h('div', { class: 'total' }, 'Cost to company'), h('div', { class: 'total' }, inr(x.employerCost - reimb)))))),
     actions: [{ label: 'Open payslip PDF', cls: 'btn-primary', keepReadOnly: true, onClick: () => { window.open(curl(`/runs/${run.id}/payslips.pdf?employee=${row.employeeId}`), '_blank'); } }]
   });
 }
@@ -969,20 +978,37 @@ PAGES.limits = async () => {
 };
 
 // ------------------------------------------------------------------ salary setup & revisions
-function salaryBreakup(result, opts = {}) {
+// Salary structure table: earnings → gross; employer PF/ESI (part of CTC) → CTC;
+// employee PF/ESI deducted → take-home. `calc` = options when only components are known.
+function salaryBreakup(result, { calc } = {}) {
   if (!result) return h('div');
   if (result.errors && result.errors.length) return h('div', { class: 'notice' }, result.errors.join(' '));
+  if (!result.employer || !result.employee) result = window.SalaryCalc.describe(result.salary || {}, calc || {});
+  const tr = (label, m, opts = {}) => h('tr', { class: opts.cls || '' },
+    h('td', { style: opts.indent ? 'padding-left:22px' : '' }, opts.bold ? h('strong', {}, label) : label),
+    h('td', { class: 'num' }, opts.bold ? h('strong', {}, num(m)) : num(m)),
+    h('td', { class: 'num' }, opts.bold ? h('strong', {}, num(m * 12)) : num(m * 12)));
+  const head = (label) => h('tr', {}, h('td', { colspan: 3, style: 'background:#f6f7f9;font-weight:600;color:var(--muted);font-size:12px' }, label));
   const comps = state.meta.fixedComponents.filter((c) => result.salary[c.key]);
+  const er = result.employer, ee = result.employee;
+  const ctcMonthly = result.gross + er.total;
   return h('div', { class: 'table-wrap' }, h('table', {},
     h('thead', {}, h('tr', {}, h('th', {}, 'Component'), h('th', { class: 'num' }, 'Monthly'), h('th', { class: 'num' }, 'Annual'))),
     h('tbody', {},
-      comps.map((c) => h('tr', {}, h('td', {}, c.label), h('td', { class: 'num' }, num(result.salary[c.key])), h('td', { class: 'num' }, num(result.salary[c.key] * 12)))),
-      h('tr', {}, h('td', {}, h('strong', {}, 'Gross salary')), h('td', { class: 'num' }, h('strong', {}, num(result.gross))), h('td', { class: 'num' }, h('strong', {}, num(result.gross * 12)))),
-      result.employer && result.employer.pf ? h('tr', {}, h('td', {}, 'Employer PF (12%)'), h('td', { class: 'num' }, num(result.employer.pf)), h('td', { class: 'num' }, num(result.employer.pf * 12))) : null,
-      result.employer && result.employer.esi ? h('tr', {}, h('td', {}, 'Employer ESI'), h('td', { class: 'num' }, num(result.employer.esi)), h('td', { class: 'num' }, num(result.employer.esi * 12))) : null,
-      result.employer && result.employer.gratuity ? h('tr', {}, h('td', {}, 'Gratuity provision (4.81%)'), h('td', { class: 'num' }, num(result.employer.gratuity)), h('td', { class: 'num' }, num(result.employer.gratuity * 12))) : null,
-      opts.noCtc ? null : h('tr', {}, h('td', {}, h('strong', {}, 'Cost to company (CTC)')), h('td', { class: 'num' }, num(result.ctcAnnual / 12)), h('td', { class: 'num' }, h('strong', {}, num(result.ctcAnnual)))))));
+      head('Earnings'),
+      comps.map((c) => tr(c.label, result.salary[c.key], { indent: true })),
+      tr('Gross salary', result.gross, { bold: true }),
+      head('Employer contributions (part of CTC, not paid in hand)'),
+      tr('PF — employer share (12%)', er.pf, { indent: true }),
+      er.esi ? tr('ESI — employer share', er.esi, { indent: true }) : null,
+      er.gratuity ? tr('Gratuity provision (4.81%)', er.gratuity, { indent: true }) : null,
+      tr('Cost to company (CTC)', ctcMonthly, { bold: true }),
+      head('Deducted from salary'),
+      tr('PF — employee share (12%)', ee.pf, { indent: true }),
+      ee.esi ? tr('ESI — employee share (0.75%)', ee.esi, { indent: true }) : null,
+      tr('Take-home before PT / TDS', result.netMonthly, { bold: true }))));
 }
+const empCalc = (emp, extra = {}) => ({ pfCeiling: 25000, pfApplicable: emp.pfApplicable !== false, esiApplicable: emp.esiApplicable !== false, pfOnActual: !!emp.pfOnActual, ...extra });
 
 // The editor used both for a new employee and for a revision.
 function salaryEditor({ template, opts, start = {}, withDate }) {
@@ -1043,8 +1069,8 @@ async function salaryModal(emp, onChange) {
     { label: 'Note', key: 'note' },
     { label: 'By', render: (r) => [r.by || '', r.at ? h('div', { class: 'help' }, dmy(r.at.slice(0, 10))) : null] },
     { label: '', render: (r) => (d.canEdit && r.id !== 'legacy' && d.revisions.length > 1 ? h('button', { class: 'btn-sm btn-danger', onclick: (e) => { e.stopPropagation(); confirmBox(`Delete the salary w.e.f. ${dmy(r.effectiveFrom)}? Draft payrolls will be recalculated.`, async () => { await capi('DELETE', `/employees/${emp.id}/salary-revisions/${r.id}`); toast('Deleted.'); onChange && onChange(); }); } }, 'Delete') : '') }
-  ], d.revisions, { onRow: (r) => modal({ title: `Salary w.e.f. ${dmy(r.effectiveFrom)}`, narrow: true, body: salaryBreakup({ salary: r.salary, gross: r.gross, ctcAnnual: r.ctcAnnual, employer: null }, { noCtc: !r.ctcAnnual }) }), empty: 'No salary set yet.' });
-  const current = h('div', {}, h('h3', {}, 'Current structure'), salaryBreakup({ salary: d.current, gross: Object.values(d.current).reduce((a, b) => a + (Number(b) || 0), 0), ctcAnnual: emp.ctcAnnual || 0, employer: null }, { noCtc: !emp.ctcAnnual }));
+  ], d.revisions, { onRow: (r) => modal({ title: `Salary w.e.f. ${dmy(r.effectiveFrom)}`, narrow: true, body: salaryBreakup({ salary: r.salary }, { calc: d.opts }) }), empty: 'No salary set yet.' });
+  const current = h('div', {}, h('h3', {}, 'Current structure'), salaryBreakup({ salary: d.current }, { calc: d.opts }));
   if (!d.canEdit) {
     modal({ title: `Salary — ${emp.name}`, body: h('div', {}, h('div', { class: 'readonly-note' }, 'View only — only logins with salary rights (set by the master in Users & Logins) can change salaries.'), current, h('h3', {}, 'History'), history) });
     return;

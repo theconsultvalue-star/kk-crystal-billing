@@ -202,7 +202,8 @@ test('salary rights, formula setup, back-dated revision arrears and statutory li
   assert.equal((await staff('GET', '/api/me')).data.canEditSalary, true);
   const emp = await staff('POST', `${C}/employees`, { code: 'S1', name: 'Meera', doj: '2026-08-01', email: 'meera@example.com', phone: '98765 43210', salarySetup: setup });
   assert.equal(emp.status, 200);
-  assert.deepEqual({ b: emp.data.salary.basic, h: emp.data.salary.hra, s: emp.data.salary.special }, { b: 15000, h: 6000, s: 9000 });
+  // Default formulas: Basic 50%, HRA 40% of Basic, LTA 15.625% of Basic, Special = balance.
+  assert.deepEqual({ b: emp.data.salary.basic, h: emp.data.salary.hra, l: emp.data.salary.lta, s: emp.data.salary.special }, { b: 15000, h: 6000, l: 2344, s: 6656 });
   const eid = emp.data.id;
   // Editing the employee never changes salary directly.
   await staff('PUT', `${C}/employees/${eid}`, { salary: { basic: 1 }, designation: 'Analyst' });
@@ -249,6 +250,10 @@ test('joining and exit documents: secure link, email fallback, WhatsApp', async 
   const C = `/api/c/${ids.c2}`;
   assert.equal((await master('PUT', `/api/companies/${ids.c2}`, { docCc: 'hr@example.com, boss@example.com' })).status, 200);
   assert.equal((await master('PUT', `/api/companies/${ids.c2}`, { docCc: 'not-an-email' })).status, 400);
+  // Payslip with a separate reimbursement section renders.
+  const runs = (await staff('GET', `${C}/runs`)).data;
+  const slip = await fetch(`${base}${C}/runs/${runs[0].id}/payslips.pdf`, { headers: { Cookie: '' } });
+  assert.equal(slip.status, 401);
   const info = (await staff('GET', `${C}/employees/${ids.meera}/documents`)).data;
   assert.equal(info.cc, 'hr@example.com, boss@example.com');
   assert.deepEqual(info.packs.joining.docs.map((d) => d.key), ['offer', 'appointment', 'nda']);

@@ -96,7 +96,9 @@ Without `DATABASE_URL`, data is stored as JSON files in `payroll/data/`. The fir
 - **Companies:** unlimited. Each company has its own PF and ESI codes, PAN/TAN, PT state, LWF rates, leave policy, weekly offs, letter templates and signatory.
 - **Employees:** personal, job, bank and statutory details. Bulk import from CSV.
 - **Salary setup:**
-  - Each company has **salary formulas**, e.g. Basic = `GROSS * 50%`, HRA = `BASIC * 40%`, Special = `BALANCE`. Formulas can use `MIN()`, `MAX()` and `ROUND()`. They can be changed per employee.
+  - Each company has **salary formulas**, e.g. Basic = `GROSS * 50%`, HRA = `BASIC * 40%`, LTA = `BASIC * 15.625%`, Special = `BALANCE`.
+  - The structure shows employer PF/ESI as part of CTC, and employee PF/ESI as deductions, down to take-home pay. Offer and appointment letters use the same layout.
+  - Payslips list reimbursements in their own section after net salary, then a **grand total** (net salary + reimbursements). Formulas can use `MIN()`, `MAX()` and `ROUND()`. They can be changed per employee.
   - Enter a monthly gross or an annual CTC and the components are worked out. CTC includes employer PF and ESI, and gratuity if the company chooses.
   - Every change is a **revision with an effective date**, and the history is kept. A revision that starts mid-month is pro-rated by days.
   - A **back-dated** revision adds arrears to the next payroll for months already paid: Basic/DA arrears count for PF, allowance arrears do not.
