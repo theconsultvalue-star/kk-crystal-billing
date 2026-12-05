@@ -1,7 +1,10 @@
 /* Payroll & HR — single-page front end (no build step). */
 'use strict';
 
-const state = { companies: [], companyId: localStorage.getItem('payroll.company') || null, meta: null, employees: [] };
+const state = { companies: [], companyId: localStorage.getItem('payroll.company') || null, meta: null, employees: [], user: null };
+const isMaster = () => state.user && state.user.role === 'master';
+const isClient = () => state.user && state.user.role === 'client';
+const canEdit = () => state.user && state.user.role !== 'client';
 const $main = document.getElementById('main');
 
 // ------------------------------------------------------------------ helpers
@@ -26,8 +29,12 @@ function h(tag, attrs, ...children) {
 }
 
 async function api(method, url, body) {
-  const res = await fetch(url, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+  const headers = { 'X-Requested-With': 'payroll-app' };
+  if (body) headers['Content-Type'] = 'application/json';
+  const res = await fetch(url, { method, headers, body: body ? JSON.stringify(body) : undefined, credentials: 'same-origin' });
   const data = res.headers.get('content-type')?.includes('json') ? await res.json() : await res.text();
+  if (res.status === 401 && url !== '/api/login') { showLogin(data && data.error); throw new Error(data.error || 'Please log in.'); }
+  if (res.status === 403 && data && data.mustChangePassword) { showChangePassword(true); throw new Error(data.error); }
   if (!res.ok) throw new Error((data && data.error) || `Request failed (${res.status})`);
   return data;
 }
@@ -101,7 +108,12 @@ function form(specs, values = {}) {
   };
 }
 
-function modal({ title, body, actions = [], left = [], narrow }) {
+function modal({ title, body, actions = [], left = [], narrow, readOnly }) {
+  if (readOnly) {
+    body.querySelectorAll('input, select, textarea').forEach((el) => { el.disabled = true; });
+    body.prepend(h('div', { class: 'readonly-note' }, 'View only — your login cannot change this.'));
+    actions = actions.filter((a) => a.keepReadOnly); left = [];
+  }
   const root = document.getElementById('modal-root');
   const close = () => { backdrop.remove(); document.removeEventListener('keydown', esc); };
   const esc = (e) => { if (e.key === 'Escape') close(); };
@@ -113,7 +125,7 @@ function modal({ title, body, actions = [], left = [], narrow }) {
     h('div', { class: `modal${narrow ? ' narrow' : ''}` },
       h('div', { class: 'modal-head' }, h('h2', {}, title), h('button', { class: 'x', onclick: close, 'aria-label': 'Close' }, '×')),
       h('div', { class: 'modal-body' }, body),
-      (actions.length || left.length) && h('div', { class: 'modal-foot' }, left.map(btn), h('div', { class: 'right' }, h('button', { onclick: close }, 'Cancel'), actions.map(btn)))));
+      h('div', { class: 'modal-foot' }, left.map(btn), h('div', { class: 'right' }, h('button', { onclick: close }, actions.length ? 'Cancel' : 'Close'), actions.map(btn)))));
   root.appendChild(backdrop);
   document.addEventListener('keydown', esc);
   const first = backdrop.querySelector('input, select, textarea');
@@ -158,7 +170,13 @@ async function loadEmployees() {
 async function render() {
   const [page, arg] = (location.hash.replace(/^#\/?/, '') || 'dashboard').split('/');
   document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.page === page));
-  if (!state.companyId) { $main.replaceChildren(welcome()); return; }
+  const navLink = document.querySelector(`#nav a[data-page="${page}"]`);
+  if (navLink && navLink.hidden) { location.hash = '#/dashboard'; return; }
+  if (page === 'users' || page === 'audit') {
+    try { $main.replaceChildren(await PAGES[page](arg)); } catch (err) { $main.replaceChildren(h('div', { class: 'notice' }, err.message)); }
+    return;
+  }
+  if (!state.companyId) { $main.replaceChildren(isMaster() ? welcome() : h('div', { class: 'welcome' }, h('h1', {}, 'No company yet'), h('p', { class: 'muted' }, 'Your login has not been given access to any company. Ask the master admin to assign one.'))); return; }
   $main.replaceChildren(h('div', { class: 'empty' }, 'Loading…'));
   try {
     await loadEmployees();
@@ -211,7 +229,7 @@ function newCompanyModal() {
 
 PAGES.companies = async () => {
   await loadCompanies();
-  return h('div', {}, pageHead('All Companies', `${state.companies.length} compan${state.companies.length === 1 ? 'y' : 'ies'}`, h('button', { class: 'btn-primary', onclick: newCompanyModal }, '+ Add company')),
+  return h('div', {}, pageHead(isMaster() ? 'All Companies' : 'My Companies', `${state.companies.length} compan${state.companies.length === 1 ? 'y' : 'ies'}`, isMaster() && h('button', { class: 'btn-primary', onclick: newCompanyModal }, '+ Add company')),
     h('div', { class: 'card' }, table([
       { label: 'Company', render: (c) => h('strong', {}, c.name) },
       { label: 'State', key: 'state' },
@@ -275,7 +293,7 @@ PAGES.company = async () => {
     h('div', { class: 'card' }, h('h2', {}, 'Statutory & payroll settings'), statutory.node),
     h('div', { class: 'card' }, h('h2', {}, 'Weekly offs'), h('p', { class: 'help' }, 'Weekly offs and holidays are skipped when counting leave days.'), offsNode),
     h('div', { class: 'card' }, h('h2', {}, 'Leave policy'), h('p', { class: 'help' }, 'Unpaid leave types (Paid unchecked) are deducted as Loss of Pay in payroll automatically.'), ltWrap),
-    h('div', { class: 'card' }, h('h2', {}, 'Danger zone'),
+    isMaster() && h('div', { class: 'card' }, h('h2', {}, 'Danger zone'),
       h('button', { class: 'btn-danger', onclick: () => confirmBox(`Delete ${c.name} and ALL its employees, payroll runs and HR records? This cannot be undone.`, async () => {
         await api('DELETE', `/api/companies/${c.id}`); state.companyId = null; await loadCompanies(); toast('Company deleted.'); go('#/dashboard');
       }) }, 'Delete this company')));
@@ -290,8 +308,8 @@ PAGES.dashboard = async () => {
   const missing = [!c.pfCode && 'PF establishment code', !c.esiCode && 'ESI employer code', !c.tan && 'TAN', c.ptState === 'NONE' && 'Professional Tax state (if applicable)'].filter(Boolean);
   return h('div', {},
     pageHead('Dashboard', c.name,
-      d.draftRun ? h('button', { onclick: () => go(`#/payroll/${d.draftRun.id}`) }, `Continue ${monthLabel(d.draftRun.month)} payroll`) : h('button', { class: 'btn-primary', onclick: () => go('#/payroll') }, 'Run payroll')),
-    missing.length ? h('div', { class: 'notice' }, `Complete company setup: ${missing.join(', ')}. `, h('a', { href: '#/company' }, 'Open settings')) : null,
+      !canEdit() ? null : d.draftRun ? h('button', { onclick: () => go(`#/payroll/${d.draftRun.id}`) }, `Continue ${monthLabel(d.draftRun.month)} payroll`) : h('button', { class: 'btn-primary', onclick: () => go('#/payroll') }, 'Run payroll')),
+    missing.length && canEdit() ? h('div', { class: 'notice' }, `Complete company setup: ${missing.join(', ')}. `, h('a', { href: '#/company' }, 'Open settings')) : null,
     h('div', { class: 'tiles' },
       tile('Active employees', d.counts.employees), tile('PF members', d.counts.pfMembers), tile('ESI members', d.counts.esiMembers),
       tile('Monthly gross (fixed)', inr(d.counts.monthlyCtc)), tile('Pending leave', d.counts.pendingLeaves), tile('Open tickets', d.counts.openTickets)),
@@ -388,6 +406,7 @@ function employeeModal(emp) {
   modal({
     title: isNew ? 'Add employee' : `${emp.name} (${emp.code})`,
     body,
+    readOnly: !canEdit(),
     left: isNew ? [] : [{ label: 'Delete', cls: 'btn-danger', onClick: () => confirmBox(`Delete ${emp.name}? Prefer setting an exit date for anyone who has been paid.`, async () => { await capi('DELETE', `/employees/${emp.id}`); toast('Employee deleted.'); render(); }), close: true }],
     actions: [{ label: isNew ? 'Add employee' : 'Save', cls: 'btn-primary', onClick: async () => {
       if (isNew) await capi('POST', '/employees', read()); else await capi('PUT', `/employees/${emp.id}`, read());
@@ -433,7 +452,7 @@ PAGES.employees = async () => {
   const search = h('input', { placeholder: 'Search name, code, department…', oninput: (e) => { q = e.target.value.toLowerCase(); draw(); } });
   const sel = h('select', { onchange: (e) => { filter = e.target.value; draw(); } }, h('option', { value: 'active' }, 'Active'), h('option', { value: 'exited' }, 'Exited'), h('option', { value: 'all' }, 'All'));
   return h('div', {}, pageHead('Employees', `${state.employees.filter(isActive).length} active`, search, sel,
-    h('button', { onclick: importModal }, 'Import CSV'), h('button', { class: 'btn-primary', onclick: () => employeeModal() }, '+ Add employee')),
+    canEdit() && h('button', { onclick: importModal }, 'Import CSV'), canEdit() && h('button', { class: 'btn-primary', onclick: () => employeeModal() }, '+ Add employee')),
   h('div', { class: 'card' }, listWrap));
 };
 
@@ -445,7 +464,7 @@ PAGES.payroll = async (runId) => {
   const create = async () => {
     try { const r = await capi('POST', '/runs', { month: monthIn.value }); go(`#/payroll/${r.id}`); } catch (e) { fail(e); }
   };
-  return h('div', {}, pageHead('Payroll Runs', 'One run per month. Finalize to lock it and record loan recoveries.', monthIn, h('button', { class: 'btn-primary', onclick: create }, 'Start payroll')),
+  return h('div', {}, pageHead('Payroll Runs', canEdit() ? 'One run per month. Finalize to lock it and record loan recoveries.' : 'Monthly payroll processed for your company.', canEdit() && monthIn, canEdit() && h('button', { class: 'btn-primary', onclick: create }, 'Start payroll')),
     h('div', { class: 'card' }, table([
       { label: 'Month', render: (r) => h('strong', {}, monthLabel(r.month)) },
       { label: 'Status', render: (r) => pill(r.status) },
@@ -486,13 +505,13 @@ function rowDetail(run, row) {
         h('div', {}, h('h3', {}, 'ESI & employer cost'), h('div', { class: 'kv' },
           line('ESI wages', x.esi.wages), line('Employer ESI (3.25%)', x.esi.employer), line('Employer LWF', x.lwf.employer),
           h('div', { class: 'total' }, 'Cost to company'), h('div', { class: 'total' }, inr(x.employerCost)))))),
-    actions: [{ label: 'Open payslip PDF', cls: 'btn-primary', onClick: () => { window.open(curl(`/runs/${run.id}/payslips.pdf?employee=${row.employeeId}`), '_blank'); } }]
+    actions: [{ label: 'Open payslip PDF', cls: 'btn-primary', keepReadOnly: true, onClick: () => { window.open(curl(`/runs/${run.id}/payslips.pdf?employee=${row.employeeId}`), '_blank'); } }]
   });
 }
 
 async function runPage(runId) {
   const run = await capi('GET', `/runs/${runId}`);
-  const locked = run.status !== 'draft';
+  const locked = run.status !== 'draft' || !canEdit();
   const changes = {};
   const saveBtn = h('button', { class: 'btn-primary', disabled: true, onclick: async () => {
     try { await capi('PUT', `/runs/${run.id}`, { inputs: changes }); toast('Saved and recalculated.'); render(); } catch (e) { fail(e); }
@@ -514,7 +533,7 @@ async function runPage(runId) {
   const grid = h('div', { class: 'table-wrap' }, h('table', { class: 'run-grid' },
     h('thead', {}, h('tr', {}, h('th', {}, 'Employee'), h('th', { class: 'num' }, 'Paid days'), INPUT_COLS.map((c) => h('th', { class: 'num' }, c.label)), ['Gross', 'PF', 'ESI', 'PT', 'TDS', 'Deductions', 'Net pay'].map((x) => h('th', { class: 'num' }, x)), h('th', {}, ''))),
     h('tbody', {}, run.rows.map((row) => h('tr', {},
-      h('td', {}, h('a', { href: 'javascript:void 0', onclick: () => rowDetail(run, row) }, row.emp.name), h('div', { class: 'help' }, row.emp.code, ' ', row.result.warnings.length ? h('span', { class: 'warn-icon', title: row.result.warnings.join('\n') }, '⚠') : '')),
+      h('td', {}, h('button', { class: 'linklike', onclick: () => rowDetail(run, row) }, row.emp.name), h('div', { class: 'help' }, row.emp.code, ' ', row.result.warnings.length ? h('span', { class: 'warn-icon', title: row.result.warnings.join('\n') }, '⚠') : '')),
       h('td', { class: 'num' }, `${row.result.paidDays}/${row.result.daysInMonth}`),
       INPUT_COLS.map((c) => h('td', { class: 'num' }, cell(row, c.key))),
       h('td', { class: 'num' }, num(row.result.gross)), h('td', { class: 'num' }, num(row.result.deductions.pf + row.result.deductions.vpf)),
@@ -525,8 +544,8 @@ async function runPage(runId) {
       [T.gross, T.pfEmployee + T.vpf, T.esiEmployee, T.pt, T.tds, T.deductions, T.net].map((v) => h('td', { class: 'num' }, num(v))), h('td', {})))));
 
   const dl = (file, label) => h('a', { class: 'btn btn-sm', href: curl(`/runs/${run.id}/export/${file}`) }, label);
-  const actions = locked
-    ? [h('button', { onclick: () => confirmBox('Reopen this payroll for editing? Loan recoveries recorded at finalization will be reversed until you finalize again.', async () => { await capi('POST', `/runs/${run.id}/reopen`); render(); }, 'Reopen') }, 'Reopen')]
+  const actions = !canEdit() ? [] : locked
+    ? [!isMaster() ? h('span', { class: 'help' }, 'Finalized — only the master login can reopen it.') : h('button', { onclick: () => confirmBox('Reopen this payroll for editing? Loan recoveries recorded at finalization will be reversed until you finalize again.', async () => { await capi('POST', `/runs/${run.id}/reopen`); render(); }, 'Reopen') }, 'Reopen')]
     : [saveBtn,
       h('button', { class: 'btn-danger', onclick: () => confirmBox(`Delete the ${monthLabel(run.month)} draft payroll?`, async () => { await capi('DELETE', `/runs/${run.id}`); go('#/payroll'); }) }, 'Delete draft'),
       h('button', { onclick: () => {
@@ -535,7 +554,7 @@ async function runPage(runId) {
       } }, 'Finalize ✓')];
 
   return h('div', {},
-    pageHead(`Payroll — ${monthLabel(run.month)}`, h('span', {}, pill(run.status), ' ', locked ? `Finalized ${dmy((run.finalizedAt || '').slice(0, 10))}` : 'Draft — figures refresh from employee master, approved leave and loans each time you open it.'),
+    pageHead(`Payroll — ${monthLabel(run.month)}`, h('span', {}, pill(run.status), ' ', run.status !== 'draft' ? `Finalized ${dmy((run.finalizedAt || '').slice(0, 10))}` : !canEdit() ? 'Draft — still being prepared, figures may change.' : 'Draft — figures refresh from employee master, approved leave and loans each time you open it.'),
       h('button', { onclick: () => go('#/payroll') }, '← All runs'), ...actions),
     h('div', { class: 'tiles' },
       [['Gross', T.gross], ['Net pay', T.net], ['PF challan', run.challan.total], ['ESI challan', run.esiSummary.total], ['Prof. Tax', T.pt], ['TDS', T.tds], ['Cost to company', T.employerCost]]
@@ -604,12 +623,12 @@ PAGES.loans = async () => {
       { key: 'startMonth', label: 'Recovery starts', type: 'month', default: new Date().toISOString().slice(0, 7) },
       { key: 'note', label: 'Note', wide: true }
     ], loan || {});
-    modal({ title: loan ? 'Edit loan / advance' : 'New loan / advance', narrow: true,
+    modal({ title: loan ? (canEdit() ? 'Edit loan / advance' : 'Loan / advance') : 'New loan / advance', narrow: true, readOnly: !canEdit(),
       body: h('div', {}, f.node, loan && loan.recoveries && loan.recoveries.length ? h('div', {}, h('h3', {}, 'Recovered'), h('ul', { class: 'plain' }, loan.recoveries.map((r) => h('li', {}, monthLabel(r.month), h('strong', {}, inr(r.amount)))))) : null),
       left: loan ? [{ label: 'Delete', cls: 'btn-danger', onClick: async () => { await capi('DELETE', `/loans/${loan.id}`); render(); } }] : [],
       actions: [{ label: 'Save', cls: 'btn-primary', onClick: async () => { if (loan) await capi('PUT', `/loans/${loan.id}`, f.read()); else await capi('POST', '/loans', f.read()); toast('Saved.'); render(); } }] });
   };
-  return h('div', {}, pageHead('Loans & Advances', 'EMIs are deducted automatically in payroll and recorded when the run is finalized.', h('button', { class: 'btn-primary', onclick: () => edit() }, '+ New loan / advance')),
+  return h('div', {}, pageHead('Loans & Advances', 'EMIs are deducted automatically in payroll and recorded when the run is finalized.', canEdit() && h('button', { class: 'btn-primary', onclick: () => edit() }, '+ New loan / advance')),
     h('div', { class: 'card' }, table([
       { label: 'Employee', render: (l) => empName(l.employeeId) },
       { label: 'Type', key: 'type' },
@@ -642,7 +661,8 @@ PAGES.leave = async () => {
     { label: 'Days', num: true, render: (l) => l.days },
     { label: 'Reason', key: 'reason' },
     { label: 'Status', render: (l) => pill(l.status) },
-    { label: '', render: (l) => h('div', { class: 'toolbar' },
+    { label: 'By', render: (l) => l.decidedBy || l.createdBy || '' },
+    { label: '', render: (l) => !canEdit() ? '' : h('div', { class: 'toolbar' },
       l.status === 'pending' && h('button', { class: 'btn-sm btn-primary', onclick: () => act(l, 'approve') }, 'Approve'),
       l.status === 'pending' && h('button', { class: 'btn-sm btn-danger', onclick: () => act(l, 'reject') }, 'Reject'),
       l.status === 'approved' && h('button', { class: 'btn-sm', onclick: () => act(l, 'cancel') }, 'Cancel')) }
@@ -658,7 +678,7 @@ PAGES.leave = async () => {
       { key: 'halfDay', label: 'Half day', type: 'checkbox' },
       { key: 'reason', label: 'Reason', wide: true }
     ]);
-    modal({ title: 'Record leave application', narrow: true, body: f.node, actions: [{ label: 'Submit', cls: 'btn-primary', onClick: async () => { await capi('POST', '/leaves', f.read()); toast('Leave recorded — approve it from the list.'); render(); } }] });
+    modal({ title: 'Record leave application', narrow: true, body: f.node, actions: [{ label: 'Submit', cls: 'btn-primary', onClick: async () => { await capi('POST', '/leaves', f.read()); toast(canEdit() ? 'Leave recorded — approve it from the list.' : 'Leave request sent for approval.'); render(); } }] });
   };
 
   const balEmp = h('select', {}, empOptions(state.employees.filter(isActive)).map((o) => h('option', { value: o.value }, o.label)));
@@ -710,21 +730,21 @@ PAGES.helpdesk = async () => {
   }
 
   function openTicket(t) {
-    const status = h('select', {}, TICKET_STATUS.map((s) => h('option', { value: s }, s.replace('_', ' '))));
+    const status = h('select', { disabled: !canEdit() }, TICKET_STATUS.map((s) => h('option', { value: s }, s.replace('_', ' '))));
     status.value = t.status;
     const reply = h('textarea', { rows: 3, placeholder: 'Write a reply / resolution note…' });
     modal({
       title: t.subject,
       body: h('div', {},
-        h('p', { class: 'muted' }, `${t.category} · ${t.employeeId ? empName(t.employeeId) : 'General'} · raised ${dmy(t.createdAt.slice(0, 10))}`),
+        h('p', { class: 'muted' }, `${t.category} · ${t.employeeId ? empName(t.employeeId) : 'General'} · raised ${dmy(t.createdAt.slice(0, 10))}${t.createdBy ? ` by ${t.createdBy}` : ''}`),
         t.description ? h('p', { style: 'white-space:pre-wrap' }, t.description) : null,
         h('div', { class: 'thread' }, (t.comments || []).map((cm) => h('div', {}, h('div', { class: 'meta' }, `${cm.by} · ${new Date(cm.at).toLocaleString('en-IN')}`), h('p', {}, cm.text)))),
         h('div', { class: 'field' }, h('label', {}, 'Status'), status),
         h('div', { class: 'field', style: 'margin-top:10px' }, h('label', {}, 'Reply'), reply)),
-      left: [{ label: 'Delete', cls: 'btn-danger', onClick: async () => { await capi('DELETE', `/tickets/${t.id}`); render(); } }],
+      left: canEdit() ? [{ label: 'Delete', cls: 'btn-danger', onClick: async () => { await capi('DELETE', `/tickets/${t.id}`); render(); } }] : [],
       actions: [{ label: 'Save', cls: 'btn-primary', onClick: async () => {
         if (reply.value.trim()) await capi('POST', `/tickets/${t.id}/comments`, { text: reply.value });
-        if (status.value !== t.status) await capi('PUT', `/tickets/${t.id}`, { status: status.value });
+        if (canEdit() && status.value !== t.status) await capi('PUT', `/tickets/${t.id}`, { status: status.value });
         toast('Ticket updated.'); render();
       } }]
     });
@@ -741,7 +761,7 @@ PAGES.notices = async () => {
   hols.sort((a, b) => a.date.localeCompare(b.date));
   const editAnn = (a) => {
     const f = form([{ key: 'title', label: 'Title', required: true, wide: true }, { key: 'body', label: 'Message', type: 'textarea', wide: true, rows: 5 }, { key: 'pinned', label: 'Pin to top', type: 'checkbox' }], a || {});
-    modal({ title: a ? 'Edit announcement' : 'New announcement', body: f.node,
+    modal({ title: a ? (canEdit() ? 'Edit announcement' : a.title) : 'New announcement', body: f.node, readOnly: !canEdit(),
       left: a ? [{ label: 'Delete', cls: 'btn-danger', onClick: async () => { await capi('DELETE', `/announcements/${a.id}`); render(); } }] : [],
       actions: [{ label: 'Publish', cls: 'btn-primary', onClick: async () => { if (a) await capi('PUT', `/announcements/${a.id}`, f.read()); else await capi('POST', '/announcements', f.read()); render(); } }] });
   };
@@ -758,12 +778,12 @@ PAGES.notices = async () => {
   };
   return h('div', {}, pageHead('Notices & Holidays', ''),
     h('div', { class: 'grid two' },
-      h('div', { class: 'card' }, h('div', { class: 'page-head' }, h('h2', {}, 'Announcements'), h('button', { class: 'btn-primary btn-sm', onclick: () => editAnn() }, '+ New')),
+      h('div', { class: 'card' }, h('div', { class: 'page-head' }, h('h2', {}, 'Announcements'), canEdit() && h('button', { class: 'btn-primary btn-sm', onclick: () => editAnn() }, '+ New')),
         anns.length ? anns.map((a) => h('div', { class: 'thread', style: 'cursor:pointer', onclick: () => editAnn(a) },
           h('div', { class: 'meta' }, a.pinned ? '📌 Pinned · ' : '', dmy(a.createdAt.slice(0, 10))), h('strong', {}, a.title), h('p', {}, a.body))) : h('div', { class: 'empty' }, 'No announcements.')),
-      h('div', { class: 'card' }, h('div', { class: 'page-head' }, h('h2', {}, 'Holiday calendar'), h('div', { class: 'toolbar' }, h('button', { class: 'btn-sm', onclick: addNational }, '+ National holidays'), h('button', { class: 'btn-primary btn-sm', onclick: addHol }, '+ Holiday'))),
+      h('div', { class: 'card' }, h('div', { class: 'page-head' }, h('h2', {}, 'Holiday calendar'), canEdit() && h('div', { class: 'toolbar' }, h('button', { class: 'btn-sm', onclick: addNational }, '+ National holidays'), h('button', { class: 'btn-primary btn-sm', onclick: addHol }, '+ Holiday'))),
         table([{ label: 'Date', render: (x) => dmy(x.date) }, { label: 'Day', render: (x) => new Date(`${x.date}T00:00:00`).toLocaleDateString('en-IN', { weekday: 'short' }) }, { label: 'Holiday', render: (x) => [x.name, x.optional ? ' (optional)' : ''] },
-          { label: '', render: (x) => h('button', { class: 'btn-sm btn-danger', onclick: async () => { await capi('DELETE', `/holidays/${x.id}`); render(); } }, 'Remove') }], hols, { empty: 'No holidays added.' }))));
+          { label: '', render: (x) => !canEdit() ? '' : h('button', { class: 'btn-sm btn-danger', onclick: async () => { await capi('DELETE', `/holidays/${x.id}`); render(); } }, 'Remove') }], hols, { empty: 'No holidays added.' }))));
 };
 
 // ------------------------------------------------------------------ letters & F&F
@@ -822,14 +842,183 @@ PAGES.letters = async () => {
   const fnf = h('div', { class: 'card' }, h('h2', {}, 'Full & Final settlement'), fnfForm.node, h('div', { style: 'margin-top:12px' }, h('button', { class: 'btn-primary', onclick: calc }, 'Calculate')), fnfOut,
     h('p', { class: 'help' }, 'Gratuity = 15/26 × last Basic+DA × completed years (≥ 6 months rounds up), payable after ~5 years, capped at ₹20 lakh. Leave encashment = EL days × (Basic+DA)/26.'));
 
-  return h('div', {}, pageHead('Letters & Full and Final', c.name), gen, fnf, tpl);
+  return h('div', {}, pageHead('Letters & Full and Final', c.name), gen, fnf, canEdit() && tpl);
+};
+
+// ------------------------------------------------------------------ boot
+// ------------------------------------------------------------------ login & account
+const ROLE_LABEL = { master: 'Master admin', staff: 'Staff', client: 'Client' };
+
+function showLogin(message) {
+  state.user = null;
+  document.getElementById('shell').hidden = true;
+  document.getElementById('modal-root').replaceChildren();
+  const user = h('input', { autocomplete: 'username', autocapitalize: 'none', required: true });
+  const pass = h('input', { type: 'password', autocomplete: 'current-password', required: true });
+  const err = h('div', { class: 'login-err' }, message && message !== 'Please log in.' ? message : '');
+  const btn = h('button', { class: 'btn-primary', type: 'submit' }, 'Log in');
+  const formEl = h('form', { onsubmit: async (e) => {
+    e.preventDefault(); btn.disabled = true; err.textContent = '';
+    try { await api('POST', '/api/login', { username: user.value, password: pass.value }); location.reload(); } catch (ex) { err.textContent = ex.message; pass.value = ''; btn.disabled = false; }
+  } },
+  h('div', { class: 'field' }, h('label', {}, 'Username'), user),
+  h('div', { class: 'field' }, h('label', {}, 'Password'), pass), btn, err);
+  document.getElementById('login-root').replaceChildren(h('div', { class: 'login-wrap' },
+    h('div', { class: 'login-card' }, h('h1', {}, 'Payroll & HR'), h('p', { class: 'muted', style: 'margin:0 0 18px' }, 'Sign in to continue'), formEl)));
+  user.focus();
+}
+
+function passwordForm(forced) {
+  const f = form([
+    { key: 'currentPassword', label: forced ? 'Temporary / current password' : 'Current password', type: 'password' },
+    { key: 'newPassword', label: 'New password', type: 'password', help: 'At least 8 characters, with letters and numbers.' },
+    { key: 'confirm', label: 'Repeat new password', type: 'password' }
+  ]);
+  f.inputs.forEach(({ s, input }) => input.setAttribute('autocomplete', s.key === 'currentPassword' ? 'current-password' : 'new-password'));
+  const submit = async () => {
+    const v = f.read();
+    if (v.newPassword !== v.confirm) throw new Error('The new passwords do not match.');
+    await api('POST', '/api/me/password', { currentPassword: v.currentPassword, newPassword: v.newPassword });
+  };
+  return { node: f.node, submit };
+}
+
+function showChangePassword(forced) {
+  if (!forced) {
+    const pf = passwordForm(false);
+    modal({ title: 'Change password', narrow: true, body: pf.node, actions: [{ label: 'Change password', cls: 'btn-primary', onClick: async () => { await pf.submit(); toast('Password changed. Other devices have been signed out.'); } }] });
+    return;
+  }
+  document.getElementById('shell').hidden = true;
+  const pf = passwordForm(true);
+  const err = h('div', { class: 'login-err' });
+  document.getElementById('login-root').replaceChildren(h('div', { class: 'login-wrap' }, h('div', { class: 'login-card', style: 'max-width:440px' },
+    h('h1', {}, 'Set your own password'), h('p', { class: 'muted' }, 'You signed in with a temporary password. Choose a new one to continue.'), pf.node,
+    h('button', { class: 'btn-primary', style: 'margin-top:14px', onclick: async () => { err.textContent = ''; try { await pf.submit(); location.reload(); } catch (e) { err.textContent = e.message; } } }, 'Save and continue'),
+    h('button', { style: 'margin-top:8px', onclick: logout }, 'Log out'), err)));
+}
+
+async function logout() {
+  try { await api('POST', '/api/logout'); } catch (e) { /* ignore */ }
+  localStorage.removeItem('payroll.company');
+  location.hash = '';
+  location.reload();
+}
+
+function renderUserbox() {
+  document.getElementById('userbox').replaceChildren(
+    h('div', { class: 'who' }, state.user.name), h('div', { class: 'role' }, ROLE_LABEL[state.user.role]),
+    h('button', { class: 'btn-sm', onclick: () => showChangePassword(false) }, 'Change password'),
+    h('button', { class: 'btn-sm', onclick: logout }, 'Log out'));
+  document.querySelectorAll('#nav a[data-roles]').forEach((a) => { a.hidden = !a.dataset.roles.split(' ').includes(state.user.role); });
+}
+
+// ------------------------------------------------------------------ users (master)
+function userModal(u) {
+  const isNew = !u;
+  u = u || { role: 'staff', allCompanies: true, companyIds: [], active: true };
+  const f = form([
+    { key: 'name', label: 'Full name', required: true },
+    { key: 'username', label: 'Username (for login)', required: true },
+    { key: 'email', label: 'Email (optional)', type: 'email' },
+    { key: 'role', label: 'Role', type: 'select', options: [
+      { value: 'staff', label: 'Staff — runs payroll & HR desk' },
+      { value: 'client', label: 'Client — views own company only' },
+      { value: 'master', label: 'Master — full control' }] },
+    ...(isNew ? [{ key: 'password', label: 'Temporary password', type: 'text', help: 'They must change it at first login. 8+ chars, letters and numbers.' }] : []),
+    ...(isNew ? [] : [{ key: 'active', label: 'Login enabled', type: 'checkbox' }])
+  ], u);
+  const roleSel = f.inputs.find((x) => x.s.key === 'role').input;
+  const allBox = h('input', { type: 'checkbox', checked: !!u.allCompanies });
+  const allLabel = h('label', { style: 'color:var(--text);display:flex;gap:6px;align-items:center;margin-bottom:8px' }, allBox, 'All companies (including ones added later)');
+  const checks = state.companies.map((c) => h('label', {}, h('input', { type: 'checkbox', value: c.id, checked: (u.companyIds || []).includes(c.id) }), c.name));
+  const scope = h('fieldset', {}, h('legend', {}, 'Company access'), allLabel, h('div', { class: 'checks' }, checks));
+  const sync = () => {
+    const r = roleSel.value;
+    scope.hidden = r === 'master';
+    allLabel.hidden = r !== 'staff';
+    checks.forEach((l) => { l.querySelector('input').disabled = r === 'staff' && allBox.checked; });
+  };
+  roleSel.addEventListener('change', sync); allBox.addEventListener('change', sync); sync();
+  const read = () => ({ ...f.read(), allCompanies: allBox.checked, companyIds: checks.map((l) => l.querySelector('input')).filter((i) => i.checked).map((i) => i.value) });
+
+  const left = isNew ? [] : [
+    { label: 'Reset password', onClick: () => {
+      const pw = form([{ key: 'password', label: 'New temporary password', help: 'They will be asked to change it at next login. All their sessions end now.' }]);
+      modal({ title: `Reset password — ${u.name}`, narrow: true, body: pw.node, actions: [{ label: 'Reset', cls: 'btn-primary', onClick: async () => { await api('POST', `/api/users/${u.id}/reset-password`, pw.read()); toast('Password reset. Share the temporary password with them privately.'); } }] });
+      return false;
+    }, close: false },
+    ...(u.id === state.user.id ? [] : [{ label: 'Delete', cls: 'btn-danger', onClick: () => confirmBox(`Delete the login "${u.username}"? (Disabling it keeps their name in the history.)`, async () => { await api('DELETE', `/api/users/${u.id}`); toast('Login deleted.'); render(); }), close: true }])
+  ];
+  modal({ title: isNew ? 'Add login' : `${u.name} (${u.username})`, narrow: true, body: h('div', {}, f.node, scope), left,
+    actions: [{ label: isNew ? 'Create login' : 'Save', cls: 'btn-primary', onClick: async () => {
+      if (isNew) await api('POST', '/api/users', read()); else await api('PUT', `/api/users/${u.id}`, read());
+      toast(isNew ? 'Login created. Share the username and temporary password privately.' : 'Saved.');
+      if (!isNew && u.id === state.user.id) state.user = await api('GET', '/api/me');
+      render();
+    } }] });
+}
+
+PAGES.users = async () => {
+  const users = await api('GET', '/api/users');
+  const access = (u) => (u.role === 'master' || u.allCompanies ? 'All companies' : u.companyIds.map((id) => (state.companies.find((c) => c.id === id) || {}).name).filter(Boolean).join(', ') || '—');
+  const order = { master: 0, staff: 1, client: 2 };
+  users.sort((a, b) => order[a.role] - order[b.role] || a.name.localeCompare(b.name));
+  return h('div', {}, pageHead('Users & Logins', 'Who can sign in, and what they can see.', h('button', { class: 'btn-primary', onclick: () => userModal() }, '+ Add login')),
+    h('div', { class: 'info' }, h('strong', {}, 'Master'), ' — everything, incl. logins, backups, adding/deleting companies and reopening finalized payroll. ',
+      h('strong', {}, 'Staff'), ' — employees, payroll, compliance files and HR desk for their companies. ',
+      h('strong', {}, 'Client'), ' — sees only their own company (payroll, payslips, reports), can record leave and raise helpdesk tickets.'),
+    h('div', { class: 'card' }, table([
+      { label: 'Name', render: (u) => h('strong', {}, u.name, u.id === state.user.id ? ' (you)' : '') },
+      { label: 'Username', key: 'username' },
+      { label: 'Role', render: (u) => pill(u.role === 'master' ? 'approved' : u.role === 'staff' ? 'open' : 'pending', ROLE_LABEL[u.role]) },
+      { label: 'Companies', render: access },
+      { label: 'Status', render: (u) => (!u.active ? pill('rejected', 'disabled') : u.mustChangePassword ? pill('pending', 'awaiting first login') : pill('approved', 'active')) },
+      { label: 'Last login', render: (u) => (u.lastLoginAt ? new Date(u.lastLoginAt).toLocaleString('en-IN') : 'never') }
+    ], users, { onRow: userModal })));
+};
+
+// ------------------------------------------------------------------ audit & backup (master)
+PAGES.audit = async () => {
+  const entries = await api('GET', '/api/audit?limit=500');
+  const compName = (id) => (state.companies.find((c) => c.id === id) || {}).name || '';
+  const restoreInput = h('input', { type: 'file', hidden: true, accept: '.json,application/json', onchange: async (e) => {
+    const file = e.target.files[0]; if (!file) return;
+    let backup;
+    try { backup = JSON.parse(await file.text()); } catch (err) { return toast('That file is not valid JSON.', true); }
+    confirmBox(`Restore the backup from ${backup.exportedAt ? new Date(backup.exportedAt).toLocaleString('en-IN') : 'an unknown date'}? This REPLACES all current companies, employees, payroll and logins with the backup's contents.`, async () => {
+      await api('POST', '/api/restore', { backup }); toast('Backup restored.'); setTimeout(() => location.reload(), 800);
+    }, 'Restore backup');
+    e.target.value = '';
+  } });
+  return h('div', {}, pageHead('Audit Log & Backup', ''),
+    h('div', { class: 'card' }, h('h2', {}, 'Backup'),
+      h('p', {}, 'Download a complete copy of all companies, employees, payroll runs, HR records and logins. Keep it somewhere safe and private — it contains salary and identity data.'),
+      h('div', { class: 'toolbar' }, h('a', { class: 'btn btn-primary', href: '/api/backup' }, 'Download full backup'),
+        h('label', { class: 'btn' }, 'Restore from backup…', restoreInput)),
+      h('p', { class: 'help' }, 'Restore replaces everything with the backup file. The hosted database also keeps its own daily backups.')),
+    h('div', { class: 'card' }, h('h2', {}, 'Recent activity'), table([
+      { label: 'When', render: (e) => new Date(e.at).toLocaleString('en-IN') },
+      { label: 'User', render: (e) => [e.username || '—', e.role ? h('span', { class: 'help' }, ` ${e.role}`) : ''] },
+      { label: 'Action', render: (e) => (e.action === 'login failed' ? pill('rejected', 'login failed') : e.action) },
+      { label: 'Company', render: (e) => compName(e.companyId) },
+      { label: 'IP', key: 'ip' }
+    ], entries, { empty: 'No activity yet.' })));
 };
 
 // ------------------------------------------------------------------ boot
 (async () => {
   try {
+    state.user = await api('GET', '/api/me');
+  } catch (e) { return; } // login / password screen already shown
+  if (state.user.mustChangePassword) { showChangePassword(true); return; }
+  try {
+    document.getElementById('shell').hidden = false;
+    document.getElementById('login-root').replaceChildren();
+    renderUserbox();
     state.meta = await api('GET', '/api/meta');
     await loadCompanies();
     render();
   } catch (e) { $main.replaceChildren(h('div', { class: 'notice' }, e.message)); }
 })();
+

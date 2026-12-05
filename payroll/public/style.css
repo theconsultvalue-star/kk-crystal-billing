@@ -65,7 +65,7 @@ tfoot td { font-weight: 650; background: #fafafa; }
 .table-wrap { overflow-x: auto; max-height: 70vh; border: 1px solid var(--border); border-radius: 8px; }
 .table-wrap table th:first-child, .table-wrap table td:first-child { position: sticky; left: 0; background: inherit; }
 .run-grid td { padding: 4px 5px; }
-.run-grid td:first-child a { white-space: nowrap; font-weight: 600; text-decoration: none; }
+.run-grid td:first-child .linklike { font-size: 13px; }
 .run-grid input { width: 64px; padding: 4px 6px; text-align: right; font-size: 13px; }
 .run-grid input.changed { background: #fffbeb; border-color: #f59e0b; }
 .run-grid tbody tr { background: #fff; }
@@ -118,3 +118,22 @@ code { background: #f3f4f6; padding: 1px 5px; border-radius: 4px; font-size: 12p
   .sidebar, .toolbar, button { display: none !important; }
   main { padding: 0; }
 }
+
+.userbox { border-top: 1px solid #374151; margin-top: 18px; padding: 12px 8px 0; font-size: 13px; }
+.userbox .who { color: #fff; font-weight: 600; }
+.userbox .role { font-size: 11px; color: #93c5fd; text-transform: uppercase; letter-spacing: .05em; }
+.userbox button { background: #1f2937; color: #d1d5db; border-color: #374151; margin: 8px 6px 0 0; }
+.userbox button:hover { background: #374151; }
+.login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; background: var(--side); }
+.login-card { background: #fff; border-radius: 12px; padding: 28px; width: 100%; max-width: 380px; box-shadow: 0 20px 50px rgba(0,0,0,.3); }
+.login-card h1 { font-size: 20px; margin: 0 0 4px; }
+.login-card .field { margin-bottom: 12px; }
+.login-card input { width: 100%; }
+.login-card button { width: 100%; justify-content: center; padding: 10px; margin-top: 6px; }
+.login-err { color: var(--danger); font-size: 13px; min-height: 18px; margin-top: 8px; }
+.linklike { background: none; border: none; padding: 0; color: var(--accent); font-weight: 600; cursor: pointer; text-align: left; white-space: nowrap; }
+.linklike:hover { background: none; text-decoration: underline; }
+.readonly-note { background: #f3f4f6; color: var(--muted); padding: 8px 12px; border-radius: 8px; font-size: 12px; margin-bottom: 12px; }
+.checks { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+.checks label { color: var(--text); font-size: 13px; display: flex; gap: 6px; align-items: center; }
+[hidden] { display: none !important; }

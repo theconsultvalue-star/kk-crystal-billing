@@ -1,48 +1,232 @@
-// Multi-company payroll, statutory compliance (PF/ESI/PT/LWF/TDS) and HR desk.
-// Run with: npm run payroll   (default http://localhost:4322)
+// Multi-company payroll, statutory compliance (PF/ESI/PT/LWF/TDS) and HR desk,
+// with role-based logins (master / staff / client).
+// Run with: npm start   (default http://localhost:4322)
 const path = require('path');
-const crypto = require('crypto');
 const express = require('express');
-const db = require('../db');
+const db = require('./db');
 const store = require('./store');
+const auth = require('./auth');
 const engine = require('./engine');
 const reports = require('./reports');
 const pdf = require('./pdf');
 
 const app = express();
-const PORT = process.env.PAYROLL_PORT || 4322;
+const PORT = process.env.PORT || process.env.PAYROLL_PORT || 4322;
+app.set('trust proxy', 1); // behind the host's HTTPS proxy: real client IP + req.secure
+app.disable('x-powered-by');
 
-// ---- Login gate (same approach as the billing app) ----
-const AUTH_USER = process.env.PAYROLL_USERNAME || process.env.BILLING_USERNAME || 'admin';
-const AUTH_PASS = process.env.PAYROLL_PASSWORD || process.env.BILLING_PASSWORD || 'changeme';
-if (!process.env.PAYROLL_PASSWORD && !process.env.BILLING_PASSWORD) {
-  console.warn('WARNING: PAYROLL_PASSWORD is not set — using the insecure default "changeme". Set PAYROLL_USERNAME/PAYROLL_PASSWORD before deploying anywhere reachable off this machine.');
-}
-function safeEqual(a, b) {
-  const A = Buffer.from(String(a)), B = Buffer.from(String(b));
-  return A.length === B.length && crypto.timingSafeEqual(A, B);
-}
+// ---- security headers ----
 app.use((req, res, next) => {
-  const [scheme, encoded] = (req.headers.authorization || '').split(' ');
-  if (scheme === 'Basic' && encoded) {
-    const decoded = Buffer.from(encoded, 'base64').toString();
-    const i = decoded.indexOf(':');
-    if (safeEqual(decoded.slice(0, i), AUTH_USER) && safeEqual(decoded.slice(i + 1), AUTH_PASS)) return next();
-  }
-  res.set('WWW-Authenticate', 'Basic realm="Payroll"');
-  res.status(401).send('Authentication required.');
+  res.set({
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'same-origin',
+    'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+  });
+  if (req.secure) res.set('Strict-Transport-Security', 'max-age=31536000');
+  if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store');
+  next();
 });
 
-app.use(express.json({ limit: '5mb' }));
+const jsonSmall = express.json({ limit: '5mb' });
+const jsonLarge = express.json({ limit: '100mb' });
+app.use((req, res, next) => (req.path === '/api/restore' ? jsonLarge : jsonSmall)(req, res, next));
 app.use(express.static(path.join(__dirname, 'public')));
 
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 const bad = (msg) => new HttpError(400, msg);
 const notFound = (what = 'Not found') => new HttpError(404, what);
+const forbidden = (msg = 'You do not have permission to do that.') => new HttpError(403, msg);
 
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+// Changes must come from the app itself (blocks cross-site form posts).
+app.use('/api', (req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD' && req.get('X-Requested-With') !== 'payroll-app') {
+    return res.status(403).json({ error: 'Request rejected.' });
+  }
+  next();
+});
+
+// ---- audit trail of every change ----
+const AUDIT_CAP = 20000;
+function audit(req, action, extra = {}) {
+  return store.append('audit', {
+    at: store.now(), userId: req.user ? req.user.id : null, username: req.user ? req.user.username : extra.username || null,
+    role: req.user ? req.user.role : null, action, ip: req.ip, ...extra
+  }, AUDIT_CAP).catch((err) => console.error('audit write failed', err));
+}
+app.use('/api', (req, res, next) => {
+  if (req.method === 'GET' || /^\/(login|logout)$/.test(req.path)) return next();
+  res.on('finish', () => {
+    if (req.user && res.statusCode < 400) audit(req, `${req.method} ${req.originalUrl.split('?')[0]}`, { companyId: req.params.cid || (req.originalUrl.match(/\/api\/c\/([^/]+)/) || [])[1] || null });
+  });
+  next();
+});
+
+// ---------------------------------------------------------------- login / account
+app.post('/api/login', wrap(async (req, res) => {
+  const { username, password } = req.body || {};
+  const uname = String(username || '').trim().toLowerCase();
+  const key = `${req.ip}|${uname}`;
+  const blocked = auth.loginBlocked(key);
+  if (blocked) throw new HttpError(429, `Too many failed attempts. Try again in ${blocked} minute(s).`);
+  const user = await auth.findByUsername(uname);
+  const ok = user && user.active !== false && auth.verifyPassword(password, user.passwordHash);
+  if (!ok) {
+    auth.noteFailure(key);
+    audit(req, 'login failed', { username: uname });
+    throw new HttpError(401, 'Wrong username or password.');
+  }
+  auth.noteSuccess(key);
+  const updated = await store.update('users', user.id, { lastLoginAt: store.now() });
+  req.user = updated;
+  await auth.issueSession(req, res, updated);
+  audit(req, 'login');
+  res.json({ user: auth.publicUser(updated) });
+}));
+
+app.post('/api/logout', (req, res) => { auth.clearSession(req, res); res.json({ ok: true }); });
+
+app.get('/api/meta', (req, res) => {
+  res.json({
+    fixedComponents: engine.FIXED_COMPONENTS,
+    variableEarnings: engine.VARIABLE_EARNINGS,
+    ptStates: Object.entries(engine.PT_STATES).map(([code, s]) => ({ code, label: s.label })),
+    letterTypes: Object.entries(pdf.DEFAULT_TEMPLATES).map(([key, t]) => ({ key, title: t.title })),
+    defaultTemplates: pdf.DEFAULT_TEMPLATES
+  });
+});
+
+// Everything below needs a logged-in user.
+app.use('/api', auth.requireUser);
+
+app.get('/api/me', (req, res) => res.json(auth.publicUser(req.user)));
+
+app.post('/api/me/password', wrap(async (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (!auth.verifyPassword(currentPassword, req.user.passwordHash)) throw bad('Current password is wrong.');
+  const weak = auth.checkPasswordStrength(newPassword);
+  if (weak) throw bad(weak);
+  if (currentPassword === newPassword) throw bad('Choose a different password.');
+  // Bumping tokenVersion signs out every other session of this user.
+  const updated = await store.update('users', req.user.id, (u) => ({ ...u, passwordHash: auth.hashPassword(newPassword), mustChangePassword: false, tokenVersion: (u.tokenVersion || 0) + 1 }));
+  await auth.issueSession(req, res, updated);
+  audit(req, 'changed own password');
+  res.json(auth.publicUser(updated));
+}));
+
+const masterOnly = (req, res, next) => (auth.isMaster(req.user) ? next() : next(forbidden('Only the master login can do that.')));
+const staffOnly = (req, res, next) => (auth.isStaffOrMaster(req.user) ? next() : next(forbidden()));
+
+// ---------------------------------------------------------------- users (master)
+function cleanUserInput(body, { creating } = {}) {
+  const u = {};
+  if (creating || 'username' in body) {
+    u.username = String(body.username || '').trim().toLowerCase();
+    if (!/^[a-z0-9._@-]{3,40}$/.test(u.username)) throw bad('Username: 3–40 characters (letters, numbers, . _ - @).');
+  }
+  if (creating || 'name' in body) { u.name = String(body.name || '').trim(); if (!u.name) throw bad('Name is required.'); }
+  if ('email' in body) u.email = String(body.email || '').trim();
+  if (creating || 'role' in body) { u.role = body.role; if (!auth.ROLES.includes(u.role)) throw bad('Choose a role.'); }
+  if ('allCompanies' in body) u.allCompanies = !!body.allCompanies;
+  if ('companyIds' in body) u.companyIds = Array.isArray(body.companyIds) ? body.companyIds.map(String) : [];
+  if ('active' in body) u.active = !!body.active;
+  return u;
+}
+
+async function assertMasterRemains(changingId, next) {
+  const users = await store.list('users');
+  const masters = users.map((u) => (u.id === changingId ? next : u)).filter((u) => u && u.role === 'master' && u.active !== false);
+  if (!masters.length) throw bad('There must always be at least one active master login.');
+}
+
+function validateScope(u) {
+  if (u.role === 'master') { u.allCompanies = true; u.companyIds = []; }
+  if (u.role === 'client') {
+    u.allCompanies = false;
+    if (!u.companyIds || !u.companyIds.length) throw bad('Pick the company (or companies) this client can see.');
+  }
+  if (u.role === 'staff' && !u.allCompanies && (!u.companyIds || !u.companyIds.length)) throw bad('Give staff access to all companies or pick at least one.');
+}
+
+app.get('/api/users', masterOnly, wrap(async (req, res) => {
+  res.json((await store.list('users')).map(auth.publicUser));
+}));
+
+app.post('/api/users', masterOnly, wrap(async (req, res) => {
+  const u = { allCompanies: false, companyIds: [], active: true, ...cleanUserInput(req.body || {}, { creating: true }) };
+  validateScope(u);
+  if (await auth.findByUsername(u.username)) throw bad(`Username "${u.username}" is taken.`);
+  const weak = auth.checkPasswordStrength((req.body || {}).password);
+  if (weak) throw bad(weak);
+  const saved = await store.insert('users', { ...u, passwordHash: auth.hashPassword(req.body.password), tokenVersion: 0, mustChangePassword: true });
+  res.json(auth.publicUser(saved));
+}));
+
+app.put('/api/users/:id', masterOnly, wrap(async (req, res) => {
+  const cur = await store.get('users', req.params.id);
+  if (!cur) throw notFound();
+  const patch = cleanUserInput(req.body || {});
+  if (patch.username && patch.username !== cur.username && await auth.findByUsername(patch.username)) throw bad(`Username "${patch.username}" is taken.`);
+  const next = { ...cur, ...patch };
+  validateScope(next);
+  await assertMasterRemains(cur.id, next);
+  // Disabling or changing role/access ends their open sessions.
+  const revoke = next.active !== cur.active || next.role !== cur.role || JSON.stringify(next.companyIds) !== JSON.stringify(cur.companyIds) || next.allCompanies !== cur.allCompanies;
+  if (revoke) next.tokenVersion = (cur.tokenVersion || 0) + 1;
+  const saved = await store.update('users', cur.id, next);
+  if (cur.id === req.user.id && revoke) await auth.issueSession(req, res, saved);
+  res.json(auth.publicUser(saved));
+}));
+
+app.post('/api/users/:id/reset-password', masterOnly, wrap(async (req, res) => {
+  const cur = await store.get('users', req.params.id);
+  if (!cur) throw notFound();
+  const weak = auth.checkPasswordStrength((req.body || {}).password);
+  if (weak) throw bad(weak);
+  await store.update('users', cur.id, (u) => ({ ...u, passwordHash: auth.hashPassword(req.body.password), mustChangePassword: true, tokenVersion: (u.tokenVersion || 0) + 1 }));
+  res.json({ ok: true });
+}));
+
+app.delete('/api/users/:id', masterOnly, wrap(async (req, res) => {
+  const cur = await store.get('users', req.params.id);
+  if (!cur) throw notFound();
+  if (cur.id === req.user.id) throw bad('You cannot delete your own login.');
+  await assertMasterRemains(cur.id, null);
+  await store.remove('users', cur.id);
+  res.json({ ok: true });
+}));
+
+// ---------------------------------------------------------------- audit & backup (master)
+app.get('/api/audit', masterOnly, wrap(async (req, res) => {
+  const limit = Math.min(Number(req.query.limit) || 300, 2000);
+  res.json((await store.list('audit')).slice(-limit).reverse());
+}));
+
+app.get('/api/backup', masterOnly, wrap(async (req, res) => {
+  const data = {};
+  for (const name of [...store.COLLECTIONS, 'users']) data[name] = await store.list(name);
+  audit(req, 'downloaded backup');
+  const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+  res.attachment(`payroll-backup-${stamp}.json`).json({ app: 'payroll-hr', version: 1, exportedAt: store.now(), data });
+}));
+
+app.post('/api/restore', masterOnly, wrap(async (req, res) => {
+  const backup = (req.body || {}).backup;
+  if (!backup || backup.app !== 'payroll-hr' || !backup.data) throw bad('That is not a payroll backup file.');
+  const users = backup.data.users || [];
+  if (!users.some((u) => u.role === 'master' && u.active !== false && u.passwordHash)) throw bad('The backup has no active master login — refusing to restore it.');
+  for (const name of store.COLLECTIONS) {
+    if (!Array.isArray(backup.data[name] || [])) throw bad(`Backup section "${name}" is damaged.`);
+  }
+  for (const name of store.COLLECTIONS) await store.replaceAll(name, backup.data[name] || []);
+  await store.replaceAll('users', users);
+  audit(req, `restored backup from ${backup.exportedAt || 'unknown date'}`);
+  res.json({ ok: true });
+}));
 
 // ---------------------------------------------------------------- companies
 const DEFAULT_LEAVE_TYPES = [
@@ -62,19 +246,8 @@ const COMPANY_DEFAULTS = {
   signatory: '', signatoryTitle: 'HR Manager'
 };
 
-app.get('/api/meta', (req, res) => {
-  res.json({
-    fixedComponents: engine.FIXED_COMPONENTS,
-    variableEarnings: engine.VARIABLE_EARNINGS,
-    ptStates: Object.entries(engine.PT_STATES).map(([code, s]) => ({ code, label: s.label })),
-    letterTypes: Object.entries(pdf.DEFAULT_TEMPLATES).map(([key, t]) => ({ key, title: t.title })),
-    defaultTemplates: pdf.DEFAULT_TEMPLATES,
-    storage: store.usingDatabase ? 'postgres' : 'json'
-  });
-});
-
 app.get('/api/companies', wrap(async (req, res) => {
-  const companies = await store.list('companies');
+  const companies = (await store.list('companies')).filter((c) => auth.canAccessCompany(req.user, c.id));
   const employees = await store.list('employees');
   res.json(companies.map((c) => ({ ...c, employeeCount: employees.filter((e) => e.companyId === c.id && !e.exitDate).length })));
 }));
@@ -93,32 +266,47 @@ function cleanCompany(body) {
   return c;
 }
 
-app.post('/api/companies', wrap(async (req, res) => {
+app.post('/api/companies', masterOnly, wrap(async (req, res) => {
   const c = cleanCompany({ ...COMPANY_DEFAULTS, ...req.body });
   if (!c.name) throw bad('Company name is required.');
   res.json(await store.insert('companies', c));
 }));
 
-app.put('/api/companies/:id', wrap(async (req, res) => {
+app.put('/api/companies/:id', staffOnly, wrap(async (req, res) => {
+  if (!auth.canAccessCompany(req.user, req.params.id)) throw notFound();
   const patch = cleanCompany(req.body || {});
   const updated = await store.update('companies', req.params.id, (cur) => ({ ...cur, ...patch }));
   if (!updated) throw notFound();
   res.json(updated);
 }));
 
-app.delete('/api/companies/:id', wrap(async (req, res) => {
+app.delete('/api/companies/:id', masterOnly, wrap(async (req, res) => {
   const id = req.params.id;
   if (!(await store.remove('companies', id))) throw notFound();
   for (const col of store.COLLECTIONS.filter((c) => c !== 'companies')) await store.removeWhere(col, (r) => r.companyId === id);
+  // Drop the company from any user's access list.
+  for (const u of await store.list('users', (x) => (x.companyIds || []).includes(id))) {
+    await store.update('users', u.id, (cur) => ({ ...cur, companyIds: cur.companyIds.filter((c) => c !== id) }));
+  }
   res.json({ ok: true });
 }));
 
-// All /api/c/:cid/* routes are scoped to one company.
+// All /api/c/:cid/* routes are scoped to one company the user may access.
+// Clients may read everything, and only change: record leave, raise tickets
+// and reply to tickets. Reopening a finalized payroll is master-only.
+const CLIENT_WRITES = [/^POST \/tickets$/, /^POST \/tickets\/[^/]+\/comments$/, /^POST \/leaves$/];
+const MASTER_WRITES = [/^POST \/runs\/[^/]+\/reopen$/];
 const scoped = express.Router({ mergeParams: true });
 app.use('/api/c/:cid', wrap(async (req, res, next) => {
+  if (!auth.canAccessCompany(req.user, req.params.cid)) throw notFound('Company not found');
   const company = await store.get('companies', req.params.cid);
   if (!company) throw notFound('Company not found');
   req.company = { ...COMPANY_DEFAULTS, ...company };
+  if (req.method !== 'GET') {
+    const sig = `${req.method} ${req.path}`;
+    if (MASTER_WRITES.some((r) => r.test(sig)) && !auth.isMaster(req.user)) throw forbidden('Only the master login can reopen a finalized payroll.');
+    if (req.user.role === 'client' && !CLIENT_WRITES.some((r) => r.test(sig))) throw forbidden('Your login can view this company but not change it.');
+  }
   next();
 }), scoped);
 
@@ -316,7 +504,7 @@ scoped.post('/leaves', wrap(async (req, res) => {
   if (!leaveTypesOf(req.company).some((t) => t.code === type)) throw bad('Choose a leave type.');
   if (!DATE_RE.test(from || '') || !DATE_RE.test(to || '') || to < from) throw bad('Enter a valid date range.');
   if (from.slice(0, 4) !== to.slice(0, 4)) throw bad('Split leave that crosses a calendar year into two applications.');
-  res.json(await store.insert('leaves', { companyId: req.company.id, employeeId, type, from, to: halfDay ? from : to, halfDay: !!halfDay, reason: reason || '', status: 'pending' }));
+  res.json(await store.insert('leaves', { companyId: req.company.id, employeeId, type, from, to: halfDay ? from : to, halfDay: !!halfDay, reason: reason || '', status: 'pending', createdBy: req.user.name }));
 }));
 
 scoped.post('/leaves/:id/:action(approve|reject|cancel)', wrap(async (req, res) => {
@@ -335,7 +523,7 @@ scoped.post('/leaves/:id/:action(approve|reject|cancel)', wrap(async (req, res) 
     const locked = await lockedMonth(req.company.id, leave.from, leave.to);
     if (locked) throw bad(`Payroll for ${locked} is finalized — reopen it before approving leave in that month.`);
   }
-  res.json(await store.update('leaves', leave.id, { status, decidedAt: store.now(), remark: (req.body || {}).remark || '' }));
+  res.json(await store.update('leaves', leave.id, { status, decidedAt: store.now(), decidedBy: req.user.name, remark: (req.body || {}).remark || '' }));
 }));
 
 scoped.delete('/leaves/:id', wrap(async (req, res) => {
@@ -361,7 +549,7 @@ function crud(name, { required = [], defaults = {}, clean = (x) => x } = {}) {
     const body = clean({ ...defaults, ...(req.body || {}) });
     for (const f of required) if (!String(body[f] ?? '').trim()) throw bad(`${f} is required.`);
     delete body.id;
-    res.json(await store.insert(name, { ...body, companyId: req.company.id }));
+    res.json(await store.insert(name, { ...body, companyId: req.company.id, createdBy: req.user.name, createdByRole: req.user.role }));
   }));
   scoped.put(`/${name}/:id`, wrap(async (req, res) => {
     const cur = await store.get(name, req.params.id);
@@ -390,7 +578,7 @@ scoped.post('/tickets/:id/comments', wrap(async (req, res) => {
   if (!cur || cur.companyId !== req.company.id) throw notFound();
   const text = String((req.body || {}).text || '').trim();
   if (!text) throw bad('Write a reply first.');
-  const comment = { at: store.now(), by: (req.body || {}).by || 'HR', text };
+  const comment = { at: store.now(), by: `${req.user.name}${req.user.role === 'client' ? ' (client)' : ''}`, text };
   res.json(await store.update('tickets', cur.id, { ...cur, comments: [...(cur.comments || []), comment] }));
 }));
 
@@ -650,11 +838,20 @@ app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
   res.status(err.status || 500).json({ error: err.status ? err.message : 'Something went wrong on the server.' });
 });
 
-if (require.main === module) {
-  (async () => {
-    if (db.isEnabled()) await db.ensureSchema();
-    app.listen(PORT, () => console.log(`Payroll app running at http://localhost:${PORT}`));
-  })();
+async function start(port = PORT) {
+  if (db.isEnabled()) await db.ensureSchema();
+  await auth.bootstrapMaster();
+  await auth.getSecret();
+  return new Promise((resolve) => {
+    const server = app.listen(port, () => {
+      console.log(`Payroll app running at http://localhost:${server.address().port} (storage: ${store.usingDatabase ? 'Postgres' : 'local JSON files'})`);
+      resolve(server);
+    });
+  });
 }
 
-module.exports = app;
+if (require.main === module) {
+  start().catch((err) => { console.error(err.message); process.exit(1); });
+}
+
+module.exports = { app, start };

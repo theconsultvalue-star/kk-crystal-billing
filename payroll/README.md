@@ -1,51 +1,110 @@
-# Payroll & HR (multi-company)
+# Payroll & HR (multi-company, multi-user)
 
-Payroll processing, Indian statutory compliance (EPF/EPS/EDLI, ESI, Professional Tax, LWF, TDS) and an HR desk, for any number of companies. It runs on the same stack as the billing app (Node + Express + pdfkit) and needs no build step.
+A web app for payroll, Indian statutory compliance (EPF/EPS/EDLI, ESI, Professional Tax, LWF, TDS) and an HR desk, across any number of companies. Everyone signs in with their own login.
 
-## Run it
+This app is **separate from KK Billing**:
+- its own web address
+- its own database
+- its own logins
+
+It only lives in the same GitHub repository, in the `payroll/` folder.
+
+## Logins and roles
+
+| Role | Who | Can do |
+|---|---|---|
+| **Master** | You | Everything: create/delete companies, create and disable logins, reset passwords, reopen a finalized payroll, download/restore backups, see the audit log. |
+| **Staff** | Your 1–2 internal people | Employees, payroll runs, PF/ESI/PT/TDS files, payslips, leave approval, helpdesk, notices, loans, letters, company settings. Works on all companies or only the ones you assign. Cannot manage logins or backups. |
+| **Client** | Your client | Sees **only their own company**. Can view and download payroll, payslips and reports, record leave requests, and raise or reply to helpdesk tickets. Cannot change anything else. |
+
+How logins work:
+- You create every login from **Users & Logins** and give each person a temporary password. They must set their own password at first sign-in.
+- Disabling a login, changing its access, or resetting its password signs that person out everywhere immediately.
+
+## Security
+
+- Passwords are stored only as salted scrypt hashes, never in plain text.
+- Sessions use signed, HttpOnly, SameSite cookies (Secure over HTTPS) and expire after 12 hours (`SESSION_HOURS`).
+- After 5 wrong passwords, that login is blocked for 15 minutes from that IP.
+- Every change is recorded in the **Audit Log** (who, what, when, IP), along with failed logins.
+- Changes must come from the app itself (CSRF guard). Strict security headers are set (CSP, no framing).
+- Data is kept in Postgres (Supabase), which has its own daily backups. The master can also download a full backup file at any time.
+
+## Deploy online (same pattern as KK Billing)
+
+### 1. Create a new Supabase project for payroll
+
+Don't reuse the billing project, so the two sets of data stay apart.
+
+- In Supabase, create a **New project** (for example `payroll-hr`, in the Mumbai region). Save the database password.
+- Go to **Project Settings → Database → Connection string → URI** and copy the **Session pooler** string. It looks like `postgresql://postgres.xxxx:PASSWORD@aws-0-ap-south-1.pooler.supabase.com:5432/postgres`.
+
+The app creates its own table (`payroll_kv`) on first start.
+
+### 2. Create a new web service
+
+Create a new web service on the same host you use for KK Billing (for example Render: **New → Web Service**, pick this repository):
+
+| Setting | Value |
+|---|---|
+| Root directory | `payroll` |
+| Build command | `npm install` |
+| Start command | `npm start` |
+| Instances | **1** (data is cached in memory, so it must not run on several instances) |
+
+### 3. Set environment variables (secrets) on that service
+
+| Variable | Value |
+|---|---|
+| `DATABASE_URL` | The Supabase connection string from step 1 |
+| `MASTER_USERNAME` | Your login name, e.g. `kkadmin` |
+| `MASTER_PASSWORD` | A strong password. Only used to create the master login on first start; change it later from the app. |
+| `MASTER_NAME` | Your display name (optional) |
+| `SESSION_SECRET` | A long random string, e.g. from `openssl rand -hex 32`. Optional: if it's missing, the app generates one and stores it in the database. |
+
+The host supplies `PORT` automatically.
+
+### 4. Open the service's URL and set up
+
+- Sign in with the master login.
+- Add your client's company.
+- In **Users & Logins**, create logins for your staff and your client.
+
+To add your own domain (e.g. `payroll.yourfirm.in`), use the host's custom-domain setting. It provides HTTPS automatically.
+
+## Run on your computer
 
 ```bash
+cd payroll
 npm install
-npm run payroll          # http://localhost:4322
-npm run test:payroll     # statutory calculation tests
+npm start            # http://localhost:4322
+npm test             # calculation + login/permission tests
 ```
 
-Login uses HTTP Basic auth. Set `PAYROLL_USERNAME` / `PAYROLL_PASSWORD`; if those aren't set it falls back to `BILLING_USERNAME` / `BILLING_PASSWORD`, then to `admin` / `changeme`.
-
-Storage: JSON files in `data/payroll/` (override with `PAYROLL_DATA_DIR`). If `DATABASE_URL` is set, data goes to the same Postgres `kv_store` table the billing app uses, under `payroll:*` keys. Port: `PAYROLL_PORT` (default 4322).
+Without `DATABASE_URL`, data is stored as JSON files in `payroll/data/`. The first start creates the master login `admin` / `changeme1`, and you'll be asked to change it.
 
 ## Features
 
-**Companies.** Add as many as you need and switch between them from the sidebar. Each company has its own PF and ESI codes, PAN/TAN, PT state, LWF rates, leave policy, weekly offs, letter templates and signatory.
+- **Companies:** unlimited. Each company has its own PF and ESI codes, PAN/TAN, PT state, LWF rates, leave policy, weekly offs, letter templates and signatory.
+- **Employees:** personal, job, bank and statutory details, plus salary structure. Bulk import from CSV.
+- **Payroll runs:**
+  - Unpaid leave becomes LOP automatically, and loan EMIs are deducted automatically. Joiners and leavers are prorated.
+  - Variable pay, and a per-month TDS override.
+  - Finalize locks the month. Only the master can reopen it.
+  - Payslip PDFs, salary register, bank sheet.
+- **Compliance:**
+  - PF: challan split (A/c 1/2/10/21/22) and the ECR 2.0 file. Handles the ₹15,000 ceiling and EPS stopping at 58.
+  - ESI: monthly upload file with reason codes, and the ₹176/day exemption.
+  - PT: slabs for MH, KA, WB, GJ, TS, AP, AS, plus custom slabs.
+  - LWF.
+  - TDS: estimate under the new or old regime.
+  - Due-date calendar and data-issue checks.
+- **HR desk:**
+  - Leave (requests, approval, balances)
+  - Helpdesk tickets
+  - Announcements and holidays
+  - Loans and advances
+  - Letters: offer, appointment, salary certificate, experience, relieving. Templates are editable.
+  - Full & Final settlement (gratuity, leave encashment, recoveries)
 
-**Employees.** Personal, job, bank and statutory details (UAN, ESI IP no., PAN, tax regime, VPF, PwD). Salary structure: Basic, DA, HRA, Conveyance, Medical, Special, Other. Leave opening balances. Bulk import from CSV (a template is available to download).
-
-**Payroll runs** (one per month per company):
-- Auto LOP from approved unpaid leave. Auto loan EMI from active loans. Joiners and leavers are prorated by days on the rolls. Proration basis is calendar days, 30 days or 26 days.
-- Variable pay: arrears, overtime, incentive, bonus, reimbursement. Other deductions and a TDS override.
-- Draft runs recalculate whenever you open them. **Finalize** locks the run and records loan recoveries. **Reopen** reverses that.
-- Payslip PDFs (one employee or all), salary register, bank transfer sheet.
-
-**Compliance:**
-- **EPF:** 12% employee share plus VPF. Employer share split into EPS 8.33% and EPF 3.67%. EDLI 0.5%. Admin charge 0.5% with a ₹500 minimum.
-  - ₹15,000 wage ceiling, with a per-employee "PF on actual wages" option.
-  - EPS stops at age 58.
-  - Optional: count allowances in PF wages (SC 2019 ruling), and the Labour Code rule that Basic+DA must be at least 50% of pay.
-  - Generates the challan breakdown (A/c 1/2/10/21/22) and the **ECR 2.0 upload file**.
-- **ESI:** 0.75% employee / 3.25% employer, rounded up to the next rupee. ₹21,000 limit (₹25,000 for PwD). Option to continue cover until the contribution period ends. No employee share when the average daily wage is ₹176 or less. Generates the **ESIC monthly upload** with reason codes.
-- **Professional Tax:** slabs for MH (including the women's exemption and ₹300 in February), KA, WB, GJ, TS, AP and AS, plus custom slabs for any other state.
-- **LWF:** employee and employer amounts in the months you configure.
-- **TDS (Sec 192):** monthly estimate under the new regime (FY 2025-26 slabs, ₹75k standard deduction, 87A rebate with marginal relief) or the old regime with declared deductions. You can override it per month. Generates a TDS report.
-- Compliance calendar (TDS by the 7th, PF/ESI by the 15th) and data checks (missing UAN, ESI no. or PAN).
-
-**HR desk:**
-- Leave: applications, approve/reject/cancel, balances (prorated quota + opening − used). Weekly offs and holidays are skipped when counting days.
-- Helpdesk tickets with categories, priority, status and a reply thread.
-- Announcements and the holiday calendar.
-- Loans and salary advances.
-- Letters (PDF): offer, appointment (with salary annexure), salary certificate, experience, relieving. Templates can be edited per company using `{{placeholders}}`.
-- Full & Final settlement: gratuity, leave encashment, notice recovery, outstanding loans. Produces a PDF statement.
-
-## Notes
-
-Statutory rates and PT slabs change. Check them against current notifications, and use the company's **Custom PT slabs** to override where needed. The TDS figure is a straight-line estimate (no surcharge or mid-year declarations), so review it before you deposit tax.
+Statutory rates and PT slabs change. Check them against current notifications. The TDS figure is a straight-line estimate, so review it before you deposit tax.

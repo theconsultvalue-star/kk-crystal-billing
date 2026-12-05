@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-<div class="shell">
+<div class="shell" id="shell" hidden>
   <aside class="sidebar">
     <div class="brand">Payroll <span>&amp; HR</span></div>
     <label class="side-label" for="company-select">Company</label>
@@ -26,12 +26,16 @@
       <a data-page="notices">Notices &amp; Holidays</a>
       <a data-page="letters">Letters &amp; F&amp;F</a>
       <div class="nav-group">Setup</div>
-      <a data-page="company">Company Settings</a>
+      <a data-page="company" data-roles="master staff">Company Settings</a>
       <a data-page="companies">All Companies</a>
+      <a data-page="users" data-roles="master">Users &amp; Logins</a>
+      <a data-page="audit" data-roles="master">Audit Log &amp; Backup</a>
     </nav>
+    <div class="userbox" id="userbox"></div>
   </aside>
   <main id="main"></main>
 </div>
+<div id="login-root"></div>
 <div id="modal-root"></div>
 <div id="toast"></div>
 <script src="app.js"></script>
