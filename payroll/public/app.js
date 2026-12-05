@@ -294,10 +294,24 @@ PAGES.company = async () => {
     { key: 'ctcIncludesGratuity', label: 'CTC includes gratuity (4.81% of Basic+DA)', type: 'checkbox', help: 'Used when a salary is entered as annual CTC. Employer PF and ESI are always included.' }
   ], { ...tpl, ctcIncludesGratuity: !!c.ctcIncludesGratuity });
   const sampleIn = h('input', { type: 'number', value: 40000, style: 'width:140px' });
+  const sampleType = h('select', { onchange: (e) => { sampleIn.value = e.target.value === 'ctc' ? 2300000 : 40000; drawSample(); } }, h('option', { value: 'gross' }, 'monthly gross'), h('option', { value: 'ctc' }, 'annual CTC'));
   const sampleOut = h('div');
   const readTpl = () => { const v = tplForm.read(); const t = {}; for (const x of state.meta.fixedComponents) t[x.key] = v[x.key]; return { t, g: v.ctcIncludesGratuity }; };
-  const drawSample = () => { const { t, g } = readTpl(); sampleOut.replaceChildren(salaryBreakup(window.SalaryCalc.compute({ total: sampleIn.value, formulas: t, opts: { pfCeiling: 25000, pfOnActual: c.pfRestrictToCeiling === false, ctcIncludesGratuity: g } }))); };
-  tplForm.node.addEventListener('input', drawSample); sampleIn.addEventListener('input', drawSample); setTimeout(drawSample);
+  const drawSample = () => { const { t, g } = readTpl(); sampleOut.replaceChildren(salaryBreakup(window.SalaryCalc.compute({ total: sampleIn.value, totalType: sampleType.value, formulas: t, opts: { pfCeiling: 25000, pfOnActual: c.pfRestrictToCeiling === false, ctcIncludesGratuity: g } }))); };
+  tplForm.node.addEventListener('input', drawSample); tplForm.node.addEventListener('change', drawSample); sampleIn.addEventListener('input', drawSample); setTimeout(drawSample);
+  // Ready-made templates: fill the boxes, then edit and save as usual.
+  const presetSel = h('select', { onchange: (e) => {
+    const p = window.SalaryCalc.PRESETS[e.target.value];
+    if (!p) return;
+    for (const { s: spec, input } of tplForm.inputs) {
+      if (spec.key === 'ctcIncludesGratuity') input.checked = !!p.ctcIncludesGratuity;
+      else if (spec.key in p.formulas) input.value = p.formulas[spec.key];
+    }
+    if (Object.values(p.formulas).some(window.SalaryCalc.usesCtc)) { sampleType.value = 'ctc'; sampleIn.value = 2300000; }
+    e.target.value = '';
+    drawSample();
+    toast('Template loaded — check the boxes, then Save settings.');
+  } }, h('option', { value: '' }, 'Load a ready-made template…'), Object.entries(window.SalaryCalc.PRESETS).map(([k, p]) => h('option', { value: k }, p.label)));
   const docSettings = form([
     { key: 'email', label: 'HR email (replies go here)', type: 'email' },
     { key: 'phone', label: 'HR phone' },
@@ -317,8 +331,9 @@ PAGES.company = async () => {
     h('div', { class: 'card' }, h('h2', {}, 'Company details'), general.node),
     h('div', { class: 'card' }, h('h2', {}, 'Statutory & payroll settings'), statutory.node),
     h('div', { class: 'card' }, h('h2', {}, 'Salary formulas'),
-      h('p', { class: 'help' }, 'How a total salary is split into components for this company. Write GROSS * 50% for half the gross, BASIC * 40% for 40% of Basic, a plain number for a fixed amount, and BALANCE for the component that takes whatever is left. MIN(), MAX() and ROUND() also work. Each employee can have their own formulas in their salary setup.'),
-      tplForm.node, h('div', { class: 'toolbar', style: 'margin:10px 0' }, h('span', {}, 'Try it with a monthly gross of ₹'), sampleIn), sampleOut),
+      h('p', { class: 'help' }, 'How a total salary is split into components for this company. Write GROSS * 50% for half the gross, MCTC * 50% for half the monthly CTC (CTC ÷ 12), BASIC * 40% for 40% of Basic, a plain number for a fixed amount, and BALANCE for the component that takes whatever is left. MIN(), MAX() and ROUND() also work. Gratuity Allowance is paid in the salary and deducted again the same month (e.g. BASIC * 4.81%), so CTC = gross + employer PF — leave it 0 if you use "CTC includes gratuity" instead. Each employee can have their own formulas in their salary setup.'),
+      h('div', { class: 'toolbar', style: 'margin-bottom:10px' }, presetSel),
+      tplForm.node, h('div', { class: 'toolbar', style: 'margin:10px 0' }, h('span', {}, 'Try it with a'), sampleType, h('span', {}, 'of ₹'), sampleIn), sampleOut),
     h('div', { class: 'card' }, h('h2', {}, 'Documents & email'), h('p', { class: 'help' }, 'Used when sending joining and exit documents to employees.'), docSettings.node),
     h('div', { class: 'card' }, h('h2', {}, 'Weekly offs'), h('p', { class: 'help' }, 'Weekly offs and holidays are skipped when counting leave days.'), offsNode),
     h('div', { class: 'card' }, h('h2', {}, 'Leave policy'), h('p', { class: 'help' }, 'Unpaid leave types (Paid unchecked) are deducted as Loss of Pay in payroll automatically.'), ltWrap),
@@ -424,8 +439,23 @@ function employeeModal(emp) {
     { key: 'ptState', label: 'PT state', type: 'select', options: ptOpts },
     { key: 'lwfApplicable', label: 'LWF applicable', type: 'checkbox' },
     { key: 'taxRegime', label: 'Income-tax regime', type: 'select', options: [{ value: 'new', label: 'New regime (115BAC)' }, { value: 'old', label: 'Old regime' }] },
-    { key: 'taxDeductions', label: 'Old-regime deductions / yr (₹)', type: 'number', help: '80C, 80D, HRA exemption etc. — used for the TDS estimate' }
+    { key: 'taxDeductions', label: 'Old-regime deductions / yr (₹)', type: 'number', help: '80C, 80D, HRA exemption etc. — used for the TDS estimate' },
+    { key: 'tdsMonthly', label: 'Fixed TDS per month (₹)', type: 'number', min: 0, blankAs: '', help: 'Blank = the app estimates TDS. Enter the figure from your tax working to deduct that every month (a figure typed in a payroll run still wins).' }
   ], emp);
+
+  // Fixed monthly deductions, e.g. health insurance — deducted every month.
+  const recurring = JSON.parse(JSON.stringify(emp.recurringDeductions || []));
+  const recWrap = h('div');
+  const drawRecurring = () => {
+    recWrap.replaceChildren(recurring.length ? h('div', { class: 'table-wrap' }, h('table', {},
+      h('thead', {}, h('tr', {}, ['Deduction', 'Amount per month (₹)', ''].map((x) => h('th', {}, x)))),
+      h('tbody', {}, recurring.map((d, i) => h('tr', {},
+        h('td', {}, h('input', { value: d.label || '', placeholder: 'e.g. Health insurance', style: 'width:240px', oninput: (e) => { d.label = e.target.value; } })),
+        h('td', {}, h('input', { type: 'number', min: 0, value: d.amount || '', style: 'width:140px', oninput: (e) => { d.amount = e.target.value; } })),
+        h('td', {}, h('button', { class: 'btn-sm btn-danger', type: 'button', onclick: () => { recurring.splice(i, 1); drawRecurring(); } }, 'Remove'))))))) : h('p', { class: 'help' }, 'None. Add things like health insurance premium or canteen that are deducted every month.'),
+    h('button', { class: 'btn-sm', type: 'button', style: 'margin-top:8px', onclick: () => { recurring.push({ label: '', amount: '' }); drawRecurring(); } }, '+ Add deduction'));
+  };
+  drawRecurring();
   const reimb = form([
     { key: 'reimbursementAllowed', label: 'Can claim reimbursements', type: 'checkbox', help: 'Lets this employee (or HR on their behalf) submit expense claims.' },
     { key: 'reimbursementLimit', label: 'Monthly claim limit (₹)', type: 'number', help: 'Optional. Claims above it are flagged, not blocked. 0 = no limit.' }
@@ -488,12 +518,13 @@ function employeeModal(emp) {
     h('fieldset', {}, h('legend', {}, 'Employment'), job.node),
     h('fieldset', {}, h('legend', {}, 'Salary structure'), salaryNode),
     h('fieldset', {}, h('legend', {}, 'Statutory (PF / ESI / PT / Tax)'), statutory.node),
+    h('fieldset', {}, h('legend', {}, 'Fixed monthly deductions'), recWrap),
     h('fieldset', {}, h('legend', {}, 'Reimbursements'), reimb.node),
     h('fieldset', {}, h('legend', {}, 'Nominees (PF / ESI / gratuity)'), nomWrap),
     h('fieldset', {}, h('legend', {}, 'Bank'), bank.node),
     h('fieldset', {}, h('legend', {}, 'Leave opening balances (carried forward)'), leaveOpening.node));
 
-  const read = () => ({ ...personal.read(), ...job.read(), ...statutory.read(), ...bank.read(), ...reimb.read(), ...leaveOpening.read(), nominees, ...(newSalary ? { salarySetup: newSalary.read() } : {}) });
+  const read = () => ({ ...personal.read(), ...job.read(), ...statutory.read(), ...bank.read(), ...reimb.read(), ...leaveOpening.read(), nominees, recurringDeductions: recurring.map((d) => ({ label: String(d.label || '').trim(), amount: Number(d.amount) || 0 })).filter((d) => d.label || d.amount), ...(newSalary ? { salarySetup: newSalary.read() } : {}) });
   modal({
     title: isNew ? 'Add employee' : `${emp.name} (${emp.code})`,
     body,
@@ -603,7 +634,10 @@ function rowDetail(run, row) {
         h('div', {}, h('h3', {}, 'Earnings'), h('div', { class: 'kv' }, earn, h('div', { class: 'total' }, 'Gross'), h('div', { class: 'total' }, inr(x.gross - reimb)))),
         h('div', {}, h('h3', {}, 'Deductions'), h('div', { class: 'kv' },
           line('PF (12%)', x.deductions.pf), line('VPF', x.deductions.vpf), line('ESI (0.75%)', x.deductions.esi), line(`Prof. Tax (${x.ptState})`, x.deductions.pt),
-          line('LWF', x.deductions.lwf), line(`TDS (estimate ${inr(x.tdsEstimate)})`, x.deductions.tds), line('Loan / advance', x.deductions.loan), line('Other', x.deductions.other),
+          line('LWF', x.deductions.lwf), line(x.tdsFixed != null ? `TDS (fixed monthly; estimate ${inr(x.tdsEstimate)})` : `TDS (estimate ${inr(x.tdsEstimate)})`, x.deductions.tds), line('Loan / advance', x.deductions.loan),
+          x.deductions.gratuity ? line('Gratuity (recovered)', x.deductions.gratuity) : null,
+          (x.recurringLines || []).map((d) => line(d.label, d.amount)),
+          line('Other', x.deductions.other),
           h('div', { class: 'total' }, 'Net salary'), h('div', { class: 'total' }, inr(x.net - reimb)),
           reimb ? [h('div', {}, 'Reimbursements'), h('div', {}, inr(reimb))] : null,
           reimb ? [h('div', { class: 'total' }, 'Grand total'), h('div', { class: 'total' }, inr(x.net))] : null)),
@@ -612,9 +646,20 @@ function rowDetail(run, row) {
           line('Employee PF (12%)', x.deductions.pf), line('Employer EPS (8.33%)', x.pf.eps), line('Employer EPF (3.67%)', x.pf.employerEpf), line('EDLI (0.5%)', x.pf.edli))),
         h('div', {}, h('h3', {}, 'ESI & employer cost'), h('div', { class: 'kv' },
           line('ESI wages', x.esi.wages), line('Employer ESI (3.25%)', x.esi.employer), line('Employer LWF', x.lwf.employer),
-          h('div', { class: 'total' }, 'Cost to company'), h('div', { class: 'total' }, inr(x.employerCost - reimb)))))),
-    actions: [{ label: 'Open payslip PDF', cls: 'btn-primary', keepReadOnly: true, onClick: () => { window.open(curl(`/runs/${run.id}/payslips.pdf?employee=${row.employeeId}`), '_blank'); } }]
+          x.ctcMonthly !== undefined ? [h('div', { class: 'total' }, 'Monthly CTC (gross + employer PF / ESI)'), h('div', { class: 'total' }, inr(x.ctcMonthly))] : null,
+          h('div', {}, 'Total employer cost (incl. EDLI, LWF)'), h('div', {}, inr(x.employerCost - reimb)))))),
+    left: canEdit() ? [{ label: '✉ Email this payslip', keepReadOnly: true, onClick: () => { payslipEmailModal(run, [row.employeeId]).catch(fail); return false; }, close: false }] : [],
+    actions: [
+      { label: '⬇ Download', keepReadOnly: true, onClick: () => { downloadPayslip(run, [row.employeeId]); return false; }, close: false },
+      { label: 'Open payslip PDF', cls: 'btn-primary', keepReadOnly: true, onClick: () => { window.open(curl(`/runs/${run.id}/payslips.pdf?employee=${row.employeeId}`), '_blank'); } }]
   });
+}
+
+// Save payslip PDF(s): one person → their PDF; several → a ZIP of separate PDFs.
+function downloadPayslip(run, ids, asZip) {
+  const q = ids && ids.length ? `?employee=${ids.join(',')}&download=1` : '?download=1';
+  const a = h('a', { href: curl(`/runs/${run.id}/payslips.${asZip || (ids && ids.length > 1) ? 'zip' : 'pdf'}${q}`), download: '' });
+  document.body.append(a); a.click(); a.remove();
 }
 
 async function runPage(runId) {
@@ -631,8 +676,8 @@ async function runPage(runId) {
     return h('input', {
       type: 'number', min: 0, step: key === 'lopDays' ? 0.5 : 1, disabled: locked,
       value: key === 'tdsOverride' ? (val === undefined || val === '' ? '' : val) : (val || ''),
-      placeholder: key === 'tdsOverride' ? String(row.result.tdsEstimate) : '0',
-      title: auto ? (key.startsWith('arrears') ? `Auto: salary revision arrears for ${(row.arrearsDetail || []).map((d) => monthLabel(d.month)).join(', ')}. Editing overrides it.` : 'Auto-filled (from approved unpaid leave / active loans / approved expense claims). Editing overrides it.') : (key === 'tdsOverride' ? 'Blank = auto estimate' : ''),
+      placeholder: key === 'tdsOverride' ? String(row.result.tdsFixed ?? row.result.tdsEstimate) : '0',
+      title: auto ? (key.startsWith('arrears') ? `Auto: salary revision arrears for ${(row.arrearsDetail || []).map((d) => monthLabel(d.month)).join(', ')}. Editing overrides it.` : 'Auto-filled (from approved unpaid leave / active loans / approved expense claims). Editing overrides it.') : (key === 'tdsOverride' ? (row.result.tdsFixed != null ? 'Blank = fixed monthly TDS from employee details' : 'Blank = auto estimate') : ''),
       oninput: (e) => { changes[row.employeeId] = { ...(changes[row.employeeId] || {}), [key]: e.target.value }; e.target.classList.add('changed'); saveBtn.disabled = false; }
     });
   };
@@ -641,7 +686,9 @@ async function runPage(runId) {
   const grid = h('div', { class: 'table-wrap' }, h('table', { class: 'run-grid' },
     h('thead', {}, h('tr', {}, h('th', {}, 'Employee'), h('th', { class: 'num' }, 'Paid days'), INPUT_COLS.map((c) => h('th', { class: 'num' }, c.label)), ['Gross', 'PF', 'ESI', 'PT', 'TDS', 'Deductions', 'Net pay'].map((x) => h('th', { class: 'num' }, x)), h('th', {}, ''))),
     h('tbody', {}, run.rows.map((row) => h('tr', {},
-      h('td', {}, h('button', { class: 'linklike', onclick: () => rowDetail(run, row) }, row.emp.name), h('div', { class: 'help' }, row.emp.code, ' ', row.result.warnings.length ? h('span', { class: 'warn-icon', title: row.result.warnings.join('\n') }, '⚠') : '')),
+      h('td', {}, h('button', { class: 'linklike', onclick: () => rowDetail(run, row) }, row.emp.name), h('div', { class: 'help', style: 'white-space:nowrap' }, row.emp.code, ' ', row.result.warnings.length ? h('span', { class: 'warn-icon', title: row.result.warnings.join('\n') }, '⚠') : '', ' ',
+        h('button', { class: 'btn-sm', title: 'Download payslip', onclick: () => downloadPayslip(run, [row.employeeId]) }, '⬇'),
+        canEdit() ? [' ', h('button', { class: 'btn-sm', title: row.emp.email ? `Email payslip to ${row.emp.email}` : 'No email in employee details', onclick: () => payslipEmailModal(run, [row.employeeId]).catch(fail) }, '✉')] : null)),
       h('td', { class: 'num' }, `${row.result.paidDays}/${row.result.daysInMonth}`),
       INPUT_COLS.map((c) => h('td', { class: 'num' }, cell(row, c.key))),
       h('td', { class: 'num' }, num(row.result.gross)), h('td', { class: 'num' }, num(row.result.deductions.pf + row.result.deductions.vpf)),
@@ -668,11 +715,12 @@ async function runPage(runId) {
       [['Gross', T.gross], ['Net pay', T.net], ['PF challan', run.challan.total], ['ESI challan', run.esiSummary.total], ['Prof. Tax', T.pt], ['TDS', T.tds], ['Cost to company', T.employerCost]]
         .map(([k, v]) => h('div', { class: 'tile' }, h('div', { class: 'k' }, k), h('div', { class: 'v' }, inr(v))))),
     h('div', { class: 'card' }, h('div', { class: 'toolbar', style: 'margin-bottom:12px' },
-      h('a', { class: 'btn btn-sm', target: '_blank', href: curl(`/runs/${run.id}/payslips.pdf`) }, '📄 All payslips (PDF)'),
+      h('a', { class: 'btn btn-sm', target: '_blank', href: curl(`/runs/${run.id}/payslips.pdf`) }, '📄 All payslips (one PDF)'),
+      h('button', { class: 'btn-sm', title: 'One PDF file per employee, in a ZIP', onclick: () => downloadPayslip(run, null, true) }, '⬇ Separate payslips (ZIP)'),
       canEdit() ? h('button', { class: 'btn-sm', onclick: () => payslipEmailModal(run).catch(fail) }, '✉ Email payslips to employees') : null,
       dl('register.csv', 'Salary register'), dl('bank.csv', 'Bank transfer sheet'), dl('ecr.txt', 'PF ECR file'), dl('esic.csv', 'ESIC upload'), dl('pt.csv', 'PT report'), dl('tds.csv', 'TDS report')),
     grid,
-    h('p', { class: 'help' }, 'Click an employee for the full breakdown and their payslip. LOP and Loan EMI fill automatically from approved unpaid leave and active loans; TDS shows the new/old-regime estimate as a placeholder — type a figure to override.')));
+    h('p', { class: 'help' }, 'Click an employee for the full breakdown and their payslip; ⬇ downloads one payslip and ✉ emails it to that employee. LOP and Loan EMI fill automatically from approved unpaid leave and active loans; TDS shows the new/old-regime estimate as a placeholder — type a figure to override.')));
 }
 
 // ------------------------------------------------------------------ compliance
@@ -1019,6 +1067,7 @@ function salaryBreakup(result, { calc } = {}) {
       head('Deducted from salary'),
       tr('PF — employee share (12%)', ee.pf, { indent: true }),
       ee.esi ? tr('ESI — employee share (0.75%)', ee.esi, { indent: true }) : null,
+      ee.gratuity ? tr('Gratuity (monthly, recovered)', ee.gratuity, { indent: true }) : null,
       tr('Take-home before PT / TDS', result.netMonthly, { bold: true }))));
 }
 const empCalc = (emp, extra = {}) => ({ pfCeiling: 25000, pfApplicable: emp.pfApplicable !== false, esiApplicable: emp.esiApplicable !== false, pfOnActual: !!emp.pfOnActual, ...extra });
@@ -1247,7 +1296,7 @@ async function filesModal(emp) {
 }
 
 // ------------------------------------------------------------------ email payslips to all employees
-async function payslipEmailModal(run) {
+async function payslipEmailModal(run, onlyIds) {
   let opts = { password: null, resend: false };
   const body = h('div');
   let selected = null;
@@ -1256,7 +1305,8 @@ async function payslipEmailModal(run) {
     const q = new URLSearchParams({ ...(opts.password ? { password: opts.password } : {}), ...(opts.resend ? { resend: '1' } : {}) });
     const d = await capi('GET', `/runs/${run.id}/payslip-email?${q}`);
     opts.password = d.password;
-    selected = new Set(d.rows.filter((r) => r.ready).map((r) => r.employeeId));
+    selected = new Set(d.rows.filter((r) => r.ready && (!onlyIds || onlyIds.includes(r.employeeId))).map((r) => r.employeeId));
+    const boxes = new Map();
     const pwSel = h('select', { onchange: (e) => { opts.password = e.target.value; load().catch(fail); } }, d.passwords.map((p) => h('option', { value: p.key }, p.label)));
     pwSel.value = d.password;
     const resend = h('input', { type: 'checkbox', checked: opts.resend, onchange: (e) => { opts.resend = e.target.checked; load().catch(fail); } });
@@ -1294,10 +1344,14 @@ async function payslipEmailModal(run) {
       h('div', { class: 'field wide' }, h('label', {}, 'Message ({name} becomes the employee\'s name)'), message),
       h('h3', {}, 'Check before sending'),
       h('p', {}, h('span', { class: 'pill approved' }, `${d.ready} ready`), ' ', d.skipped ? h('span', { class: 'pill pending' }, `${d.skipped} will be skipped`) : null, ' ', count),
+      h('div', { class: 'toolbar', style: 'margin-bottom:6px' },
+        h('button', { class: 'btn-sm', type: 'button', onclick: () => { for (const [id, cb] of boxes) { cb.checked = true; selected.add(id); } updateCount(); } }, 'Select all ready'),
+        h('button', { class: 'btn-sm', type: 'button', onclick: () => { for (const [, cb] of boxes) cb.checked = false; selected.clear(); updateCount(); } }, 'Select none'),
+        h('button', { class: 'btn-sm', type: 'button', onclick: () => { if (!selected.size) return toast('Tick at least one employee.', true); downloadPayslip(run, [...selected]); } }, '⬇ Download the ticked payslips')),
       h('div', { class: 'table-wrap', style: 'max-height:380px;overflow:auto' }, h('table', {},
         h('thead', {}, h('tr', {}, ['', 'Code', 'Name', 'Email', 'Net pay', 'Check', 'Last sent'].map((x) => h('th', {}, x)))),
         h('tbody', {}, d.rows.map((r) => h('tr', {},
-          h('td', {}, r.ready ? h('input', { type: 'checkbox', checked: true, onchange: (e) => { if (e.target.checked) selected.add(r.employeeId); else selected.delete(r.employeeId); updateCount(); } }) : ''),
+          h('td', {}, r.ready ? (() => { const cb = h('input', { type: 'checkbox', checked: selected.has(r.employeeId), onchange: (e) => { if (e.target.checked) selected.add(r.employeeId); else selected.delete(r.employeeId); updateCount(); } }); boxes.set(r.employeeId, cb); return cb; })() : ''),
           h('td', {}, r.code), h('td', {}, r.name), h('td', {}, r.email || '—'), h('td', { class: 'num' }, num(r.net)),
           h('td', {}, r.ready ? h('span', { style: 'color:var(--ok, #15803d)' }, '✓ Ready') : h('span', { style: 'color:var(--danger)' }, r.reasons.join('; ')),
             r.notes.length ? h('div', { class: 'help' }, r.notes.join(' ')) : null),
@@ -1421,6 +1475,18 @@ function claimUploader({ self, categories, employees, onDone }) {
     h('div', { class: 'field' }, h('label', {}, 'Screenshot or photo of the bill / UPI payment'), fileInput),
     status, preview, notes, formWrap, h('div', { style: 'margin-top:12px' }, submitBtn));
 }
+
+// Employee login: own payslips from finalized payrolls.
+PAGES.mypayslips = async () => {
+  const list = await capi('GET', '/my/payslips');
+  return h('div', {}, pageHead('My Payslips'),
+    h('div', { class: 'card' }, list.length ? h('div', { class: 'table-wrap' }, h('table', {},
+      h('thead', {}, h('tr', {}, ['Month', 'Gross', 'Deductions', 'Net pay', ''].map((x, i) => h('th', { class: i && i < 4 ? 'num' : '' }, x)))),
+      h('tbody', {}, list.map((p) => h('tr', {},
+        h('td', {}, monthLabel(p.month)), h('td', { class: 'num' }, num(p.gross)), h('td', { class: 'num' }, num(p.deductions)), h('td', { class: 'num' }, h('strong', {}, num(p.net))),
+        h('td', {}, h('a', { class: 'btn btn-sm', target: '_blank', href: curl(`/my/payslips/${p.runId}.pdf`) }, 'View'), ' ',
+          h('a', { class: 'btn btn-sm', href: curl(`/my/payslips/${p.runId}.pdf?download=1`) }, '⬇ Download'))))))) : h('p', { class: 'empty' }, 'No payslips yet — they appear here once HR finalizes the month\'s payroll.')));
+};
 
 // Employee self-service page.
 PAGES.my = async () => {

@@ -57,7 +57,7 @@ function buildRegisterCsv(run) {
   const header = [
     'Emp Code', 'Name', 'Department', 'Designation', 'UAN', 'ESI No', 'PAN', 'Days in Month', 'LOP Days', 'Paid Days',
     ...FIXED_COMPONENTS.map((c) => c.label), ...VARIABLE_EARNINGS.map((v) => v.label), 'Gross',
-    'PF (EE)', 'VPF', 'ESI (EE)', 'Prof. Tax', 'LWF (EE)', 'TDS', 'Loan/Advance', 'Other Ded.', 'Total Deductions', 'Net Pay',
+    'PF (EE)', 'VPF', 'ESI (EE)', 'Prof. Tax', 'LWF (EE)', 'TDS', 'Loan/Advance', 'Gratuity (recovered)', 'Fixed Deductions', 'Other Ded.', 'Total Deductions', 'Net Pay',
     'EPF Wages', 'EPS (ER)', 'EPF Diff (ER)', 'EDLI (ER)', 'ESI (ER)', 'LWF (ER)', 'Cost to Company'
   ];
   const rows = run.rows.map((r) => {
@@ -67,13 +67,13 @@ function buildRegisterCsv(run) {
       x.daysInMonth, x.lopDays, x.paidDays,
       ...FIXED_COMPONENTS.map((c) => x.earnings[c.key]), ...VARIABLE_EARNINGS.map((v) => x.earnings[v.key]), x.gross,
       x.deductions.pf, x.deductions.vpf, x.deductions.esi, x.deductions.pt, x.deductions.lwf, x.deductions.tds,
-      x.deductions.loan, x.deductions.other, x.totalDeductions, x.net,
+      x.deductions.loan, x.deductions.gratuity || 0, x.deductions.recurring || 0, x.deductions.other, x.totalDeductions, x.net,
       x.pf.epfWages, x.pf.eps, x.pf.employerEpf, x.pf.edli, x.esi.employer, x.lwf.employer, x.employerCost
     ];
   });
   const t = run.totals;
   rows.push(['TOTAL', '', '', '', '', '', '', '', '', '', ...FIXED_COMPONENTS.map(() => ''), ...VARIABLE_EARNINGS.map(() => ''),
-    t.gross, t.pfEmployee, t.vpf, t.esiEmployee, t.pt, t.lwfEmployee, t.tds, t.loan, t.other, t.deductions, t.net,
+    t.gross, t.pfEmployee, t.vpf, t.esiEmployee, t.pt, t.lwfEmployee, t.tds, t.loan, t.gratuity || 0, t.recurring || 0, t.other, t.deductions, t.net,
     t.epfWages, t.eps, t.employerEpf, t.edli, t.esiEmployer, t.lwfEmployer, t.employerCost]);
   return toCsv(header, rows);
 }

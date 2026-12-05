@@ -22,8 +22,10 @@ const LIMIT_FIELDS = [
 const DEFAULT_LIMITS = [
   { from: '2014-09', pfCeiling: 15000, epsCeiling: 15000, edliCeiling: 15000, esiCeiling: 21000, esiCeilingPwd: 25000, esiExemptDaily: 176,
     esiEeRate: 0.75, esiErRate: 3.25, edliRate: 0.5, pfAdminRate: 0.5, pfAdminMin: 500, note: 'EPF ceiling ₹15,000 (Sep 2014); ESI rates from Jul 2019' },
-  { from: '2026-10', pfCeiling: 25000, epsCeiling: 25000, edliCeiling: 25000, esiCeiling: 21000, esiCeilingPwd: 25000, esiExemptDaily: 176,
-    esiEeRate: 0.75, esiErRate: 3.25, edliRate: 0.5, pfAdminRate: 0.5, pfAdminMin: 500, note: 'EPF wage ceiling ₹25,000 — S.O. 5109(E) dated 17-Sep-2026' }
+  // Pension (EPS) is still worked out on ₹15,000 — as payroll providers do from
+  // Oct 2026 (e.g. EPS ₹1,250 with employer PF ₹3,000). Edit if that changes.
+  { from: '2026-10', pfCeiling: 25000, epsCeiling: 15000, edliCeiling: 25000, esiCeiling: 21000, esiCeilingPwd: 25000, esiExemptDaily: 176,
+    esiEeRate: 0.75, esiErRate: 3.25, edliRate: 0.5, pfAdminRate: 0.5, pfAdminMin: 500, note: 'EPF wage ceiling ₹25,000 — S.O. 5109(E) dated 17-Sep-2026; pension (EPS) still on ₹15,000' }
 ];
 // Kept for reference/tests: the ceilings of the first row.
 const PF_CEILING = DEFAULT_LIMITS[0].pfCeiling;
@@ -47,8 +49,12 @@ const FIXED_COMPONENTS = [
   { key: 'medical', label: 'Medical Allowance' },
   { key: 'lta', label: 'Leave Travel Allowance (LTA)' },
   { key: 'special', label: 'Special Allowance' },
-  { key: 'other', label: 'Other Allowance' }
+  { key: 'other', label: 'Other Allowance' },
+  // Gratuity paid in the salary and recovered the same month (CTC = gross +
+  // employer PF). Not wages for PF/ESI/PT; it is in the tax estimate.
+  { key: 'gratuity', label: 'Gratuity Allowance', recovered: true }
 ];
+const isRecovered = (key) => key === 'gratuity';
 
 // Variable earnings entered per payroll run, and which wage bases they count in.
 const VARIABLE_EARNINGS = [
@@ -178,6 +184,17 @@ function annualIncomeTax({ annualGross, regime, deductions }) {
 function fixedTotal(salary) {
   return FIXED_COMPONENTS.reduce((s, c) => s + num(salary && salary[c.key]), 0);
 }
+// Fixed pay without the gratuity that is paid and recovered.
+function wageTotal(salary) {
+  return FIXED_COMPONENTS.reduce((s, c) => s + (isRecovered(c.key) ? 0 : num(salary && salary[c.key])), 0);
+}
+
+// Fixed monthly deductions kept on the employee, e.g. health insurance.
+function recurringDeductionsOf(emp) {
+  return (Array.isArray(emp.recurringDeductions) ? emp.recurringDeductions : [])
+    .map((d) => ({ label: String((d && d.label) || '').trim(), amount: r0(d && d.amount) }))
+    .filter((d) => d.label && d.amount > 0);
+}
 function monthlyFixedGross(emp) {
   return fixedTotal(emp.salary);
 }
@@ -259,7 +276,7 @@ function computeEmployeePay(emp, company, month, input = {}, limits = limitsFor(
   if (company.labourCodeWageRule) {
     // Code on Wages: excluded components above 50% of total remuneration are
     // added back to "wages".
-    const fixedEarned = FIXED_COMPONENTS.reduce((s, c) => s + earnings[c.key], 0) + earnings.arrears + earnings.arrearsOther;
+    const fixedEarned = FIXED_COMPONENTS.reduce((s, c) => s + (isRecovered(c.key) ? 0 : earnings[c.key]), 0) + earnings.arrears + earnings.arrearsOther;
     const minWages = fixedEarned * 0.5;
     if (pfWages < minWages) pfWages = r0(minWages);
   }
@@ -284,11 +301,11 @@ function computeEmployeePay(emp, company, month, input = {}, limits = limitsFor(
   // ---- ESI ----
   const esiWages = Object.entries(earnings).reduce((s, [k, v]) => {
     const vdef = VARIABLE_EARNINGS.find((x) => x.key === k);
-    return s + (vdef && !vdef.esi ? 0 : v);
+    return s + ((vdef && !vdef.esi) || isRecovered(k) ? 0 : v);
   }, 0);
   const esiCeiling = emp.disabled ? L.esiCeilingPwd : L.esiCeiling;
   const esiCovered = !!emp.esiApplicable && paidDays > 0 &&
-    (emp.esiContinueCover || fixedTotal(salary) <= esiCeiling);
+    (emp.esiContinueCover || wageTotal(salary) <= esiCeiling);
   const esi = { applicable: esiCovered, wages: 0, employee: 0, employer: 0, days: paidDays };
   if (esiCovered) {
     esi.wages = esiWages;
@@ -300,7 +317,7 @@ function computeEmployeePay(emp, company, month, input = {}, limits = limitsFor(
   // ---- PT ----
   const ptState = emp.ptState || company.ptState || 'NONE';
   const pt = emp.ptApplicable === false ? 0 : professionalTax({
-    state: ptState, gross: gross - earnings.reimbursement, month, gender: emp.gender, customSlabs: company.ptCustomSlabs
+    state: ptState, gross: gross - earnings.reimbursement - earnings.gratuity, month, gender: emp.gender, customSlabs: company.ptCustomSlabs
   });
 
   // ---- LWF ----
@@ -314,10 +331,17 @@ function computeEmployeePay(emp, company, month, input = {}, limits = limitsFor(
   // ---- TDS ----
   let tds;
   let tdsEstimate = 0;
+  // The gratuity allowance is paid as salary, so it stays in the tax estimate.
   const annualGross = fixedTotal(salary) * 12;
   tdsEstimate = r0(annualIncomeTax({ annualGross, regime: emp.taxRegime || 'new', deductions: emp.taxDeductions }) / 12);
+  // A fixed monthly TDS on the employee (e.g. from the tax consultant's
+  // working) replaces the estimate; a figure typed in the run beats both.
+  const tdsFixed = emp.tdsMonthly !== undefined && emp.tdsMonthly !== null && emp.tdsMonthly !== '' ? r0(emp.tdsMonthly) : null;
   if (input.tdsOverride !== undefined && input.tdsOverride !== null && input.tdsOverride !== '') tds = r0(input.tdsOverride);
-  else tds = paidDays > 0 ? tdsEstimate : 0;
+  else if (paidDays <= 0) tds = 0;
+  else tds = tdsFixed !== null ? tdsFixed : tdsEstimate;
+
+  const recurringLines = paidDays > 0 ? recurringDeductionsOf(emp) : [];
 
   const deductions = {
     pf: pf.employee,
@@ -327,11 +351,15 @@ function computeEmployeePay(emp, company, month, input = {}, limits = limitsFor(
     lwf: lwf.employee,
     tds,
     loan: r0(input.loanRecovery),
+    gratuity: earnings.gratuity,
+    recurring: recurringLines.reduce((s, d) => s + d.amount, 0),
     other: r0(input.otherDeduction)
   };
   const totalDeductions = Object.values(deductions).reduce((s, n) => s + n, 0);
   const net = gross - totalDeductions;
   const employerCost = gross + pf.eps + pf.employerEpf + pf.edli + esi.employer + lwf.employer;
+  // Monthly CTC as in the offer: salary + employer PF + employer ESI.
+  const ctcMonthly = gross - earnings.reimbursement + pf.eps + pf.employerEpf + esi.employer;
 
   const warnings = [];
   if (net < 0) warnings.push('Net pay is negative — reduce deductions.');
@@ -342,7 +370,7 @@ function computeEmployeePay(emp, company, month, input = {}, limits = limitsFor(
 
   return {
     daysInMonth: dim, onRollsDays: onRolls, lopDays, paidDays, ncpDays: lopDays,
-    earnings, gross, pf, esi, pt, ptState, lwf, tds, tdsEstimate, deductions, totalDeductions, net, employerCost, warnings
+    earnings, gross, pf, esi, pt, ptState, lwf, tds, tdsEstimate, tdsFixed, deductions, recurringLines, totalDeductions, net, employerCost, ctcMonthly, warnings
   };
 }
 
@@ -397,7 +425,7 @@ function fullAndFinal({ emp, lastWorkingDay, elBalance, noticeShortfallDays, oth
 }
 
 module.exports = {
-  PF_CEILING, ESI_CEILING, LIMIT_FIELDS, DEFAULT_LIMITS, limitsFor, fixedTotal, revisionsOf, salaryOn, salaryForMonth, FIXED_COMPONENTS, VARIABLE_EARNINGS, PT_STATES,
+  PF_CEILING, ESI_CEILING, LIMIT_FIELDS, DEFAULT_LIMITS, limitsFor, fixedTotal, wageTotal, isRecovered, recurringDeductionsOf, revisionsOf, salaryOn, salaryForMonth, FIXED_COMPONENTS, VARIABLE_EARNINGS, PT_STATES,
   daysInMonth, monthStart, monthEnd, ageOn, employedDays, isOnRolls,
   professionalTax, annualIncomeTax, monthlyFixedGross, payFactor,
   computeEmployeePay, pfChallan, esiSummary, fullAndFinal, parseCustomSlabs

@@ -331,7 +331,7 @@ function cleanCompany(body) {
   if ('salaryTemplate' in c) {
     const t = {};
     for (const k of SalaryCalc.COMPONENTS.map((x) => x.key)) t[k] = String((c.salaryTemplate || {})[k] ?? '0').trim() || '0';
-    const errs = SalaryCalc.validateTemplate(t);
+    const errs = SalaryCalc.validateTemplate(t, { ctcIncludesGratuity: !!c.ctcIncludesGratuity });
     if (errs.length) throw bad(`Salary formulas: ${errs.join(' ')}`);
     c.salaryTemplate = t;
   }
@@ -418,7 +418,7 @@ app.delete('/api/statutory', masterOnly, wrap(async (req, res) => {
 // and reply to tickets. Reopening a finalized payroll is master-only.
 const CLIENT_WRITES = [/^POST \/tickets$/, /^POST \/tickets\/[^/]+\/comments$/, /^POST \/leaves$/, /^POST \/claims\/[^/]+\/(approve|reject)$/, /^POST \/claims\/analyse$/];
 // Employees may only use their self-service routes (and view their own receipt images).
-const EMPLOYEE_ROUTES = [/^(GET|POST) \/my\/(info|claims|claims\/analyse)$/, /^DELETE \/my\/claims\/[^/]+$/, /^GET \/files\/[^/]+$/];
+const EMPLOYEE_ROUTES = [/^(GET|POST) \/my\/(info|claims|claims\/analyse)$/, /^GET \/my\/payslips(\/[^/]+\.pdf)?$/, /^DELETE \/my\/claims\/[^/]+$/, /^GET \/files\/[^/]+$/];
 const MASTER_WRITES = [/^POST \/runs\/[^/]+\/reopen$/];
 const scoped = express.Router({ mergeParams: true });
 app.use('/api/c/:cid', wrap(async (req, res, next) => {
@@ -506,6 +506,16 @@ function cleanEmployee(body) {
     e.leaveOpening = lo;
   }
   for (const k of ['vpfPercent', 'taxDeductions', 'reimbursementLimit']) if (k in e) e[k] = Number(e[k]) || 0;
+  // Blank = use the estimate; a number (even 0) = deduct that TDS every month.
+  if ('tdsMonthly' in e) e.tdsMonthly = e.tdsMonthly === '' || e.tdsMonthly === null || e.tdsMonthly === undefined ? '' : Math.max(0, Math.round(Number(e.tdsMonthly) || 0));
+  if ('recurringDeductions' in e) {
+    if (!Array.isArray(e.recurringDeductions)) throw bad('Fixed monthly deductions must be a list.');
+    e.recurringDeductions = e.recurringDeductions.slice(0, 10)
+      .map((d) => ({ label: String((d && d.label) || '').trim().slice(0, 60), amount: Math.max(0, Math.round(Number(d && d.amount) || 0)) }))
+      .filter((d) => d.label || d.amount);
+    const noName = e.recurringDeductions.find((d) => !d.label);
+    if (noName) throw bad('Give each fixed monthly deduction a name (e.g. Health insurance).');
+  }
   if (e.permanentSameAsCurrent) e.permanentAddress = e.address ?? e.permanentAddress;
   delete e.permanentSameAsCurrent;
   for (const k of ['fatherName', 'motherName', 'spouseName', 'address', 'permanentAddress']) if (k in e) e[k] = String(e[k] ?? '').trim();
@@ -553,7 +563,8 @@ async function salaryOpts(company, emp, effectiveFrom) {
   return {
     pfCeiling: L.pfCeiling, esiCeiling: L.esiCeiling, esiErRate: L.esiErRate, esiEeRate: L.esiEeRate,
     pfApplicable: emp.pfApplicable !== false, esiApplicable: emp.esiApplicable !== false, pfOnActual: !!emp.pfOnActual || company.pfRestrictToCeiling === false,
-    ctcIncludesGratuity: !!company.ctcIncludesGratuity
+    ctcIncludesGratuity: !!company.ctcIncludesGratuity,
+    recurringDeductions: engine.recurringDeductionsOf(emp)
   };
 }
 
@@ -1198,11 +1209,12 @@ scoped.delete('/my/claims/:id', wrap(async (req, res) => {
 
 // ---------------------------------------------------------------- payroll runs
 function sumTotals(rows) {
-  const t = { employees: rows.length, gross: 0, net: 0, deductions: 0, pfEmployee: 0, vpf: 0, esiEmployee: 0, pt: 0, lwfEmployee: 0, tds: 0, loan: 0, other: 0, epfWages: 0, eps: 0, employerEpf: 0, edli: 0, esiEmployer: 0, lwfEmployer: 0, employerCost: 0 };
+  const t = { employees: rows.length, gross: 0, net: 0, deductions: 0, pfEmployee: 0, vpf: 0, esiEmployee: 0, pt: 0, lwfEmployee: 0, tds: 0, loan: 0, gratuity: 0, recurring: 0, other: 0, epfWages: 0, eps: 0, employerEpf: 0, edli: 0, esiEmployer: 0, lwfEmployer: 0, employerCost: 0 };
   for (const { result: x } of rows) {
     t.gross += x.gross; t.net += x.net; t.deductions += x.totalDeductions;
     t.pfEmployee += x.deductions.pf; t.vpf += x.deductions.vpf; t.esiEmployee += x.deductions.esi; t.pt += x.deductions.pt;
     t.lwfEmployee += x.deductions.lwf; t.tds += x.deductions.tds; t.loan += x.deductions.loan; t.other += x.deductions.other;
+    t.gratuity += x.deductions.gratuity || 0; t.recurring += x.deductions.recurring || 0;
     t.epfWages += x.pf.epfWages; t.eps += x.pf.eps; t.employerEpf += x.pf.employerEpf; t.edli += x.pf.edli;
     t.esiEmployer += x.esi.employer; t.lwfEmployer += x.lwf.employer; t.employerCost += x.employerCost;
   }
@@ -1276,7 +1288,7 @@ function salaryArrears(emp, company, month, finalizedRuns) {
     const fresh = engine.computeEmployeePay(emp, company, F.month, { lopDays: old.result.lopDays }).earnings;
     const was = old.result.earnings;
     const bd = (x) => (x.basic || 0) + (x.da || 0);
-    const oth = (x) => engine.FIXED_COMPONENTS.filter((c) => c.key !== 'basic' && c.key !== 'da').reduce((s, c) => s + (x[c.key] || 0), 0);
+    const oth = (x) => engine.FIXED_COMPONENTS.filter((c) => c.key !== 'basic' && c.key !== 'da' && !engine.isRecovered(c.key)).reduce((s, c) => s + (x[c.key] || 0), 0);
     let basicDa = bd(fresh) - bd(was), other = oth(fresh) - oth(was);
     // Less arrears for that month already paid in later payrolls.
     for (const G of finalizedRuns) {
@@ -1411,14 +1423,82 @@ scoped.get('/runs/:rid/export/:file', wrap(async (req, res) => {
   res.type(def[0]).attachment(`${fileBase(req.company, run, def[2])}.${ext}`).send(def[1](run, req.company));
 }));
 
+// ?employee=<id>[,<id>…] picks people; ?download=1 saves instead of opening.
+const pickRows = (run, q) => {
+  if (!q.employee) return run.rows;
+  const ids = new Set(String(q.employee).split(','));
+  return run.rows.filter((r) => ids.has(r.employeeId));
+};
+const payslipName = (emp, month) => `Payslip_${emp.code}_${String(emp.name || '').replace(/[^A-Za-z0-9]+/g, '_')}_${month}.pdf`;
+
 scoped.get('/runs/:rid/payslips.pdf', wrap(async (req, res) => {
   const run = await runForExport(req);
-  const picked = req.query.employee ? run.rows.filter((r) => r.employeeId === req.query.employee) : run.rows;
-  const rows = await withClaimLines(req.company, picked);
+  const picked = pickRows(run, req.query);
+  if (!picked.length) throw notFound('No such employee in this payroll.');
+  const rows = await payslipRows(req.company, run, picked);
   const buf = await pdf.payslipsPdf(req.company, run, rows);
-  const name = rows.length === 1 ? `Payslip_${rows[0].emp.code}_${run.month}.pdf` : `${fileBase(req.company, run, 'Payslips')}.pdf`;
-  res.type('application/pdf').set('Content-Disposition', `inline; filename="${name}"`).send(buf);
+  const name = rows.length === 1 ? payslipName(rows[0].emp, run.month) : `${fileBase(req.company, run, 'Payslips')}.pdf`;
+  res.type('application/pdf').set('Content-Disposition', `${req.query.download ? 'attachment' : 'inline'}; filename="${name}"`).send(buf);
 }));
+
+// One PDF per employee, in a ZIP — ready to forward individually.
+scoped.get('/runs/:rid/payslips.zip', wrap(async (req, res) => {
+  const run = await runForExport(req);
+  const picked = pickRows(run, req.query);
+  if (!picked.length) throw notFound('No such employee in this payroll.');
+  const rows = await payslipRows(req.company, run, picked);
+  const files = [];
+  for (const row of rows) files.push({ name: payslipName(row.emp, run.month), data: await pdf.payslipsPdf(req.company, run, [row]) });
+  audit(req, `downloaded ${files.length} payslips for ${run.month} (ZIP)`);
+  res.type('application/zip').set('Content-Disposition', `attachment; filename="${fileBase(req.company, run, 'Payslips')}.zip"`).send(zip(files));
+}));
+
+// Employee login: own payslips from finalized payrolls.
+scoped.get('/my/payslips', wrap(async (req, res) => {
+  const emp = await myEmployee(req);
+  const runs = await store.list('runs', (r) => r.companyId === req.company.id && r.status === 'finalized' && r.rows.some((x) => x.employeeId === emp.id));
+  res.json(runs.sort((a, b) => b.month.localeCompare(a.month)).map((r) => {
+    const x = r.rows.find((y) => y.employeeId === emp.id).result;
+    return { runId: r.id, month: r.month, gross: x.gross, deductions: x.totalDeductions, net: x.net };
+  }));
+}));
+
+scoped.get('/my/payslips/:file', wrap(async (req, res) => {
+  const emp = await myEmployee(req);
+  const runId = req.params.file.replace(/\.pdf$/, '');
+  const run = await store.get('runs', runId);
+  if (!run || run.companyId !== req.company.id || run.status !== 'finalized') throw notFound();
+  const row = run.rows.find((r) => r.employeeId === emp.id);
+  if (!row) throw notFound();
+  const rows = await payslipRows(req.company, run, [row]);
+  const buf = await pdf.payslipsPdf(req.company, run, rows);
+  res.type('application/pdf').set('Content-Disposition', `${req.query.download ? 'attachment' : 'inline'}; filename="${payslipName(row.emp, run.month)}"`).send(buf);
+}));
+
+// Payslip extras: claim lines, today's employee details, attendance.
+async function payslipRows(company, run, picked) {
+  const rows = await withClaimLines(company, picked);
+  const employees = new Map((await store.list('employees', (e) => e.companyId === company.id)).map((e) => [e.id, e]));
+  const holidays = await store.list('holidays', (h) => h.companyId === company.id);
+  const from = engine.monthStart(run.month), to = engine.monthEnd(run.month);
+  return rows.map((r) => {
+    // Personal details may have been filled in after the payroll was run.
+    const cur = employees.get(r.employeeId) || {};
+    const emp = { ...cur, ...r.emp };
+    for (const [k, v] of Object.entries(cur)) if ((emp[k] === undefined || emp[k] === '' || emp[k] === null) && v) emp[k] = v;
+    const start = emp.doj && emp.doj > from ? emp.doj : from;
+    const end = emp.exitDate && emp.exitDate < to ? emp.exitDate : to;
+    let weeklyOffs = 0, hols = 0;
+    for (let d = new Date(`${start}T00:00:00Z`); d.toISOString().slice(0, 10) <= end; d.setUTCDate(d.getUTCDate() + 1)) {
+      const iso = d.toISOString().slice(0, 10);
+      if ((company.weeklyOffs || []).includes(d.getUTCDay())) weeklyOffs++;
+      else if (holidays.some((h) => h.date === iso)) hols++;
+    }
+    const x = r.result;
+    const attendance = { daysInMonth: x.daysInMonth, onRolls: x.onRollsDays, weeklyOffs, holidays: hols, workingDays: Math.max(0, x.onRollsDays - weeklyOffs - hols), lop: x.lopDays, paidDays: x.paidDays };
+    return { ...r, emp, attendance };
+  });
+}
 
 // Each claim paid with this salary appears on the payslip.
 async function withClaimLines(company, picked) {
@@ -1511,7 +1591,7 @@ scoped.post('/runs/:rid/payslip-email', wrap(async (req, res) => {
       const emp = employees.get(t.employeeId) || row.emp;
       let result;
       try {
-        const [withClaims] = await withClaimLines(company, [row]);
+        const [withClaims] = await payslipRows(company, run, [row]);
         const pw = PAYSLIP_PASSWORDS[password].of ? PAYSLIP_PASSWORDS[password].of(emp) : null;
         const buffer = await pdf.payslipsPdf(company, run, [withClaims], { password: pw });
         const text = `${message ? `${message.replace(/\{name\}/g, emp.name)}\n\n` : `Dear ${emp.name},\n\nPlease find attached your payslip for ${month}.\n\n`}` +

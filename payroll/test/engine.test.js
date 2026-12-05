@@ -121,7 +121,8 @@ test('PF ceiling ₹25,000 from Oct 2026, and an edited limits table is honoured
   const r = e.computeEmployeePay(emp({ salary: { basic: 30000, hra: 12000 } }), company, '2026-11', {});
   assert.equal(r.pf.epfWages, 25000);
   assert.equal(r.pf.employee, 3000);
-  assert.equal(r.pf.eps, 2083);
+  assert.equal(r.pf.eps, 1250); // pension still on ₹15,000
+  assert.equal(r.pf.employerEpf, 1750);
   assert.equal(r.pf.edli, 125);
   const table = [{ ...e.DEFAULT_LIMITS[0] }, { ...e.DEFAULT_LIMITS[0], from: '2026-11', pfCeiling: 20000, epsCeiling: 20000, edliCeiling: 20000 }];
   const r2 = e.computeEmployeePay(emp({ salary: { basic: 30000 } }), company, '2026-11', {}, e.limitsFor('2026-11', table));
@@ -140,4 +141,32 @@ test('salary revision mid-month is pro-rated by calendar days', () => {
   assert.equal(nov.earnings.basic, 15000 * 20 / 30 + 18000 * 10 / 30); // 16000
   assert.ok(nov.warnings.some((w) => /revised/.test(w)));
   assert.equal(e.computeEmployeePay(x, company, '2026-12', {}).earnings.hra, 7200);
+});
+
+test('CTC-based structure, gratuity paid & recovered, fixed deductions (matches a provider payslip)', () => {
+  const S = require('../public/salary.js');
+  const c = S.compute({ total: 2300000, totalType: 'ctc', formulas: S.PRESETS.ctcBased.formulas, opts: { pfCeiling: 25000, esiCeiling: 21000 } });
+  assert.deepEqual(c.errors, []);
+  assert.equal(c.salary.basic, 95833);
+  assert.equal(c.salary.hra, 47917);
+  assert.equal(c.salary.lta, 14974);
+  assert.equal(c.salary.gratuity, 4610);
+  assert.equal(c.salary.special, 25333);
+  assert.equal(c.gross, 188667);
+  assert.equal(c.employer.pf, 3000);
+  // CTC formulas need a CTC.
+  assert.match(S.compute({ total: 50000, formulas: S.PRESETS.ctcBased.formulas }).errors[0], /CTC/);
+
+  const r = e.computeEmployeePay(emp({ salary: c.salary, recurringDeductions: [{ label: 'Health insurance', amount: 396 }], tdsMonthly: 20910 }), { ...company, ptState: 'KA' }, '2026-10', {});
+  assert.equal(r.gross, 188667);
+  assert.equal(r.deductions.gratuity, 4610);
+  assert.equal(r.deductions.recurring, 396);
+  assert.equal(r.recurringLines[0].label, 'Health insurance');
+  assert.equal(r.deductions.tds, 20910);
+  assert.equal(r.deductions.pt, 200);
+  assert.equal(r.totalDeductions, 29116);
+  assert.equal(r.net, 159551);
+  assert.equal(r.ctcMonthly, 191667);
+  // A figure typed in the run still wins over the fixed TDS.
+  assert.equal(e.computeEmployeePay(emp({ salary: c.salary, tdsMonthly: 20910 }), company, '2026-10', { tdsOverride: 100 }).deductions.tds, 100);
 });

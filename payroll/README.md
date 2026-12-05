@@ -103,11 +103,23 @@ Without `DATABASE_URL`, data is stored as JSON files in `payroll/data/`. The fir
   - Each person gets only their own payslip, optionally password-protected (PAN or date of birth).
   - Progress and results are saved on the payroll.
   - This needs email set up (Brevo, below). The free plan allows 300 emails a day.
+- **Download and send payslips:**
+  - In a payroll run, ⬇ next to a name downloads that person's payslip and ✉ emails it to them.
+  - *All payslips (one PDF)* opens everyone in one file. *Separate payslips (ZIP)* gives one PDF per employee, named with code and name.
+  - In the email window you can tick any set of people (select all / none) and send, or download only the ticked payslips.
+  - Employees with a login see **My Payslips** and can view or download their own payslips from finalized months.
+- **Payslip layout:** father's name, date of birth, PAN, Aadhaar (masked to the last 4 digits), UAN, bank, IFSC, mobile, email, both addresses, and attendance (days in month, weekly offs, holidays, working days, LOP, paid days). Employer PF is split into **Pension (EPS)** and **PF (EPF)**, followed by the **monthly CTC** (gross + employer PF / ESI).
+- **Fixed monthly deductions:** on the employee, add items such as *Health insurance ₹396*. They are deducted every month and shown by name on the payslip.
+- **Fixed TDS:** an employee can carry a fixed monthly TDS (e.g. from your tax working). It replaces the estimate, and a figure typed in the payroll run still overrides it.
 - **Salary setup:**
   - Each company has **salary formulas**, e.g. Basic = `GROSS * 50%`, HRA = `BASIC * 40%`, LTA = `BASIC * 15.625%`, Special = `BALANCE`.
   - The structure shows employer PF/ESI as part of CTC, and employee PF/ESI as deductions, down to take-home pay. Offer and appointment letters use the same layout.
   - Payslips list reimbursements in their own section after net salary, then a **grand total** (net salary + reimbursements). Formulas can use `MIN()`, `MAX()` and `ROUND()`. They can be changed per employee.
   - Enter a monthly gross or an annual CTC and the components are worked out. CTC includes employer PF and ESI, and gratuity if the company chooses.
+  - Formulas can use the CTC: `MCTC` is the monthly CTC (CTC ÷ 12), e.g. Basic = `MCTC * 50%`. These work when the salary is entered as annual CTC.
+  - **Gratuity Allowance (paid & recovered):** e.g. `BASIC * 4.81%`. It is paid in gross and deducted again as *Gratuity (monthly, recovered)*, so CTC = gross + employer PF. It is not counted as PF / ESI / PT wages. Use this **or** "CTC includes gratuity", not both.
+  - *Load a ready-made template* includes a **CTC-based** one: Basic 50% of monthly CTC, HRA 50% of Basic, LTA 15.625%, gratuity 4.81%, Special = balance. On CTC ₹23,00,000 it gives Basic 95,833, HRA 47,917, LTA 14,974, Special 25,333, Gratuity 4,610, gross 1,88,667 and monthly CTC 1,91,667.
+  - From Oct 2026 the EPF ceiling is ₹25,000, while pension (EPS) stays on ₹15,000 (EPS ₹1,250 + EPF ₹1,750 = ₹3,000). For a structure set before Oct 2026, employer PF rises from ₹1,800 to ₹3,000. To keep the same CTC, add a revision from 01-10-2026 with the same CTC.
   - Every change is a **revision with an effective date**, and the history is kept. A revision that starts mid-month is pro-rated by days.
   - A **back-dated** revision adds arrears to the next payroll for months already paid: Basic/DA arrears count for PF, allowance arrears do not.
   - Only the master and staff given **salary rights** can set salaries. Everyone else sees them view-only.

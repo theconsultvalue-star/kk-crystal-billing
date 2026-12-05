@@ -18,7 +18,7 @@ test.after(() => { server.close(); fs.rmSync(process.env.PAYROLL_DATA_DIR, { rec
 // Tiny cookie-keeping client per user.
 function client() {
   let cookie = '';
-  return async (method, url, body, extraHeaders = {}) => {
+  const call = async (method, url, body, extraHeaders = {}) => {
     const res = await fetch(base + url, {
       method,
       headers: { 'X-Requested-With': 'payroll-app', 'Content-Type': 'application/json', Cookie: cookie, ...extraHeaders },
@@ -29,6 +29,8 @@ function client() {
     const data = (res.headers.get('content-type') || '').includes('json') ? await res.json() : await res.text();
     return { status: res.status, data };
   };
+  call.cookie = () => cookie;
+  return call;
 }
 
 const master = client(), staff = client(), cust = client(), other = client(), anon = client();
@@ -359,6 +361,44 @@ test('payslips emailed to everyone after checks, with optional password', async 
     for (const k of ['BREVO_API_KEY', 'MAIL_FROM', 'BREVO_API_URL', 'PAYSLIP_EMAIL_GAP_MS']) delete process.env[k];
     mock.close();
   }
+});
+
+test('payslip download (one, several as ZIP), fixed deductions and employee self-service', async () => {
+  const C = `/api/c/${ids.c2}`;
+  const runs = (await staff('GET', `${C}/runs`)).data;
+  const nov = runs.find((r) => r.month === '2026-11');
+  // Fixed monthly deductions and fixed TDS are saved and validated.
+  assert.equal((await staff('PUT', `${C}/employees/${ids.meera}`, { recurringDeductions: [{ label: '', amount: 100 }] })).status, 400);
+  const saved = (await staff('PUT', `${C}/employees/${ids.meera}`, { recurringDeductions: [{ label: 'Health insurance', amount: 396 }], tdsMonthly: '' })).data;
+  assert.deepEqual(saved.recurringDeductions, [{ label: 'Health insurance', amount: 396 }]);
+  assert.equal(saved.tdsMonthly, '');
+  const dec = runs.find((r) => r.month === '2026-12');
+  const decRow = (await staff('GET', `${C}/runs/${dec.id}`)).data.rows.find((r) => r.employeeId === ids.meera);
+  assert.equal(decRow.result.deductions.recurring, 396);
+
+  const get = async (url) => { const r = await fetch(base + url, { headers: { Cookie: staff.cookie() } }); return { status: r.status, type: r.headers.get('content-type'), disp: r.headers.get('content-disposition'), buf: Buffer.from(await r.arrayBuffer()) }; };
+  const one = await get(`${C}/runs/${nov.id}/payslips.pdf?employee=${ids.meera}&download=1`);
+  assert.equal(one.status, 200);
+  assert.match(one.disp, /^attachment; filename="Payslip_S1_Meera/);
+  assert.equal(one.buf.subarray(0, 4).toString(), '%PDF');
+  const z = await get(`${C}/runs/${nov.id}/payslips.zip`);
+  assert.equal(z.status, 200);
+  assert.equal(z.buf.readUInt32LE(0), 0x04034b50);
+  assert.match(z.buf.toString('latin1'), /Payslip_S1_Meera[^"]*\.pdf/);
+  assert.equal((await get(`${C}/runs/${nov.id}/payslips.pdf?employee=nobody`)).status, 404);
+
+  // The employee sees and downloads only their own finalized payslips.
+  assert.equal((await master('POST', '/api/users', { name: 'Meera', username: 'meera', role: 'employee', employeeId: ids.meera, password: 'Meera12345' })).status, 200);
+  const me = client();
+  await me('POST', '/api/login', { username: 'meera', password: 'Meera12345' });
+  await me('POST', '/api/me/password', { currentPassword: 'Meera12345', newPassword: 'MeeraOwn123' });
+  const mine = (await me('GET', `${C}/my/payslips`)).data;
+  assert.equal(mine[0].month, '2026-11'); // newest first; December is still a draft
+  assert.ok(!mine.some((p) => p.month === '2026-12'));
+  const pdfRes = await me('GET', `${C}/my/payslips/${nov.id}.pdf`);
+  assert.equal(pdfRes.status, 200);
+  assert.equal((await me('GET', `${C}/my/payslips/${dec.id}.pdf`)).status, 404);
+  assert.equal((await me('GET', `${C}/runs/${nov.id}/payslips.pdf`)).status, 403);
 });
 
 test('only master manages users, companies and backups', async () => {

@@ -58,23 +58,53 @@ function drawPayslip(doc, company, run, row) {
   companyHeader(doc, company, `Payslip for ${monthLabel(run.month)}`);
   const left = 40, width = doc.page.width - 80, colW = width / 2;
 
-  // Employee details grid
+  // Employee details grid (blank fields are left out)
+  const aadhaar = String(emp.aadhaar || '').replace(/\D/g, '');
   const details = [
     ['Employee Code', emp.code], ['Name', emp.name],
+    ["Father's Name", emp.fatherName], ['Date of Birth', emp.dob && fmtDate(emp.dob)],
     ['Designation', emp.designation], ['Department', emp.department],
-    ['Date of Joining', fmtDate(emp.doj)], ['PAN', (emp.pan || '-').toUpperCase()],
-    ['UAN', emp.uan || '-'], ['ESI No.', emp.esiNumber || '-'],
-    ['Bank A/c', emp.bankAccount ? `${emp.bankName || ''} ${emp.bankAccount}` : '-'], ['Days Paid / Month', `${x.paidDays} / ${x.daysInMonth} (LOP ${x.lopDays})`]
-  ];
+    ['Date of Joining', fmtDate(emp.doj)], ['PAN', emp.pan && emp.pan.toUpperCase()],
+    // Aadhaar is shown masked, as UIDAI requires for printed documents.
+    ['Aadhaar', aadhaar.length === 12 ? `XXXX XXXX ${aadhaar.slice(8)}` : ''], ['UAN', emp.uan],
+    ['ESI No.', emp.esiNumber], ['Bank', emp.bankName],
+    ['Bank A/c No.', emp.bankAccount], ['IFSC', emp.bankIfsc && emp.bankIfsc.toUpperCase()],
+    ['Mobile', emp.phone], ['Email', emp.email],
+    ['Tax Regime', emp.taxRegime === 'old' ? 'Old regime' : 'New regime'], ['Location (PT)', x.ptState && x.ptState !== 'NONE' ? x.ptState : '']
+  ].filter(([, v]) => v);
   doc.fontSize(8.5);
   let y = doc.y;
+  const kv = (k, v, cx, cy, w) => {
+    doc.font('Helvetica').fillColor('#555').text(k, cx, cy, { width: 92, height: 11, ellipsis: true });
+    doc.font('Helvetica-Bold').fillColor('#111').text(String(v), cx + 92, cy, { width: w - 96, height: 11, ellipsis: true });
+  };
   details.forEach(([k, v], i) => {
-    const cx = left + (i % 2) * colW;
-    if (i % 2 === 0 && i) y += 15;
-    doc.font('Helvetica').fillColor('#555').text(k, cx, y, { width: 95 });
-    doc.font('Helvetica-Bold').fillColor('#111').text(String(v || '-'), cx + 95, y, { width: colW - 100 });
+    if (i % 2 === 0 && i) y += 13;
+    kv(k, v, left + (i % 2) * colW, y, colW);
   });
-  y += 24;
+  y += 13;
+  const perm = emp.permanentAddress && emp.permanentAddress !== emp.address ? emp.permanentAddress : '';
+  for (const [k, v] of [[perm ? 'Current Address' : 'Address', emp.address], ['Permanent Address', perm]]) {
+    if (!v) continue;
+    const text = String(v).replace(/\s*\n\s*/g, ', ');
+    doc.font('Helvetica').fillColor('#555').text(k, left, y, { width: 92 });
+    doc.font('Helvetica-Bold').fillColor('#111').text(text, left + 92, y, { width: width - 96, height: 22, ellipsis: true });
+    y += doc.heightOfString(text, { width: width - 96 }) > 12 ? 24 : 13;
+  }
+  y += 6;
+
+  // Attendance
+  const a = row.attendance || { daysInMonth: x.daysInMonth, lop: x.lopDays, paidDays: x.paidDays };
+  const att = [['Days in Month', a.daysInMonth], ['Weekly Offs', a.weeklyOffs], ['Holidays', a.holidays], ['Working Days', a.workingDays], ['LOP Days', a.lop], ['Paid Days', a.paidDays]]
+    .filter(([, v]) => v !== undefined);
+  const cw = width / att.length;
+  doc.rect(left, y, width, 30).strokeColor('#bbb').stroke();
+  att.forEach(([k, v], i) => {
+    doc.font('Helvetica').fontSize(7.5).fillColor('#555').text(k, left + i * cw, y + 4, { width: cw, align: 'center' });
+    doc.font('Helvetica-Bold').fontSize(9.5).fillColor('#111').text(String(v), left + i * cw, y + 15, { width: cw, align: 'center' });
+  });
+  doc.fontSize(8.5);
+  y += 40;
 
   // Earnings / deductions table
   // Reimbursements are not salary: shown in their own section and added at the end.
@@ -85,7 +115,9 @@ function drawPayslip(doc, company, run, row) {
   const ded = [
     ['Provident Fund', x.deductions.pf], ['Voluntary PF', x.deductions.vpf], ['ESI', x.deductions.esi],
     ['Professional Tax', x.deductions.pt], ['Labour Welfare Fund', x.deductions.lwf], ['Income Tax (TDS)', x.deductions.tds],
-    ['Loan / Advance', x.deductions.loan], ['Other Deductions', x.deductions.other]
+    ['Loan / Advance', x.deductions.loan], ['Gratuity (monthly, recovered)', x.deductions.gratuity],
+    ...(x.recurringLines || []).map((d) => [d.label, d.amount]),
+    ['Other Deductions', x.deductions.other]
   ].filter(([, v]) => v);
   const rowsN = Math.max(earnings.length, ded.length, 1);
   const lh = 16;
@@ -144,19 +176,22 @@ function drawPayslip(doc, company, run, row) {
 
   // Employer contributions are part of CTC, paid to PF/ESI, not to the employee.
   const er = [
-    x.pf.applicable && ['PF — employer share (EPS + EPF)', x.pf.eps + x.pf.employerEpf],
-    x.pf.applicable && x.pf.edli && ['EDLI', x.pf.edli],
-    x.esi.applicable && ['ESI — employer share', x.esi.employer],
-    x.lwf.employer && ['LWF — employer share', x.lwf.employer]
+    x.pf.applicable && ['Pension (EPS 8.33%)', x.pf.eps],
+    x.pf.applicable && ['Provident Fund (EPF)', x.pf.employerEpf],
+    x.pf.applicable && ['Total employer PF', x.pf.eps + x.pf.employerEpf, true],
+    x.esi.applicable && ['ESI — employer share', x.esi.employer]
   ].filter(Boolean);
   if (er.length) {
     doc.fillColor('#555').font('Helvetica-Bold').fontSize(8).text('Employer contributions (part of CTC, paid to PF / ESI — not deducted from pay)', left, y);
     y += 12;
-    doc.font('Helvetica');
-    for (const [k, v] of er) { doc.text(k, left + 6, y, { width: 260 }); doc.text(inr(v), left + 270, y, { width: 80, align: 'right' }); y += 11; }
-    doc.font('Helvetica-Bold').text('Cost to company this month (Gross Earnings + employer contributions)', left + 6, y, { width: 260 });
-    doc.text(inr(x.employerCost - reimb), left + 270, y, { width: 80, align: 'right' });
-    y = doc.y + 6;
+    for (const [k, v, b] of er) { doc.font(b ? 'Helvetica-Bold' : 'Helvetica').text(k, left + 6, y, { width: 260 }); doc.text(inr(v), left + 270, y, { width: 80, align: 'right' }); y += 11; }
+    const ctc = x.ctcMonthly !== undefined ? x.ctcMonthly : salaryGross + x.pf.eps + x.pf.employerEpf + x.esi.employer;
+    doc.font('Helvetica-Bold').text('Monthly CTC (Gross Earnings + employer PF / ESI)', left + 6, y, { width: 260 });
+    doc.text(inr(ctc), left + 270, y, { width: 80, align: 'right' });
+    y += 11;
+    const other = [x.pf.applicable && x.pf.edli && `EDLI ${inr(x.pf.edli)}`, x.pf.applicable && x.pf.adminCharges && `PF admin ${inr(x.pf.adminCharges)}`, x.lwf.employer && `LWF ${inr(x.lwf.employer)}`].filter(Boolean);
+    if (other.length) { doc.font('Helvetica').fillColor('#777').fontSize(7.5).text(`Also paid by the employer: ${other.join(' · ')}`, left + 6, y, { width: width - 12 }); y += 10; }
+    y += 2;
   }
   doc.fontSize(7.5).fillColor('#888').text('This is a computer-generated payslip and does not require a signature.', left, y + 10, { width, align: 'center' });
 }
@@ -398,6 +433,9 @@ function drawSalaryTable(doc, emp, salaryOpts) {
   head('Deductions from salary');
   line('PF — employee share (12%)', s.employee.pf, false, true);
   if (s.employee.esi) line('ESI — employee share (0.75%)', s.employee.esi, false, true);
+  if (s.employee.gratuity) line('Gratuity (monthly, recovered)', s.employee.gratuity, false, true);
+  for (const d of salaryOpts.recurringDeductions || []) line(d.label, d.amount, false, true);
+  if ((salaryOpts.recurringDeductions || []).length) s.netMonthly -= salaryOpts.recurringDeductions.reduce((t, d) => t + d.amount, 0);
   line('Take-home before Professional Tax / TDS', s.netMonthly, true);
   doc.moveDown(1).font('Helvetica').fontSize(8.5).fillColor('#555').text('Professional Tax and income tax (TDS) are deducted as applicable under law. PF and ESI follow the statutory wage ceilings in force.', 80);
 }
