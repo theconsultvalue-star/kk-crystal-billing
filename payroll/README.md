@@ -15,7 +15,7 @@ It only lives in the same GitHub repository, in the `payroll/` folder.
 |---|---|---|
 | **Master** | You | Everything: create/delete companies, create and disable logins, reset passwords, reopen a finalized payroll, download/restore backups, see the audit log. |
 | **Staff** | Your 1–2 internal people | Employees, payroll runs, PF/ESI/PT/TDS files, payslips, leave approval, helpdesk, notices, loans, letters, company settings. Works on all companies or only the ones you assign. Cannot manage logins or backups. Sets and revises salaries **only if** you tick *Can set and revise salaries* on their login (e.g. your HR person); otherwise salaries are view-only for them. |
-| **Client** | Your client | Sees **only their own company**. Can view and download payroll, payslips and reports, record leave requests, and raise or reply to helpdesk tickets, and approve or reject expense claims. Cannot change anything else. |
+| **Client** | Your client | Sees **only their own company**. Can view and download payroll, payslips and reports, record leave requests, and raise or reply to helpdesk tickets. Can **view** expense claims but not approve them. Cannot change anything else. |
 | **Employee** | An employee who claims expenses | Sees **only their own reimbursement claims**: uploads a bill or UPI screenshot, checks the details filled in from it, submits, and tracks status. One login per employee, linked to their employee record. |
 
 How logins work:
@@ -153,6 +153,8 @@ Without `DATABASE_URL`, data is stored as JSON files in `payroll/data/`. The fir
 - **Reimbursements:**
   - Turn on **Can claim reimbursements** for each employee who may claim, with an optional monthly limit. Over-limit claims are flagged, not blocked.
   - The employee (or staff on their behalf) uploads a screenshot. The text is read **in the browser**, so the image goes to no outside service. Amount, date, vendor, GSTIN, UPI ref and expense type are filled in.
+  - **Who approves:** only the **master** or a **staff** login, from *Reimbursements* (the dashboard shows *Claims to check & approve*). Clients and employees can only view.
+  - **Checking before approval:** the approver sees the bill or screenshot beside the claim and must tick every check: bill opened and readable, amount matches, date / vendor / payment details match, and genuine expense within policy, not claimed before. If the claim has warnings (possible duplicate, over the monthly limit), the approver must also confirm they looked into them. Who checked it and when is saved on the claim. Rejecting needs a reason, which the employee sees.
   - **Learning:** each approval remembers the vendor, the type of expense and the purpose (per employee). A later bill from the same vendor, or a screenshot that looks like an approved one, is pre-filled the same way. Corrections at approval time win.
   - Duplicate checks: the same screenshot or UPI reference twice is refused. Same vendor, amount and date, bills over 90 days old, and over-limit claims are flagged.
   - Approved claims are added automatically to that month's payroll under *Reimbursement* (whole rupees) and are marked paid when the payroll is finalized. A claim can also be marked paid outside payroll.

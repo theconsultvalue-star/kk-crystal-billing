@@ -356,7 +356,8 @@ PAGES.dashboard = async () => {
     missing.length && canEdit() ? h('div', { class: 'notice' }, `Complete company setup: ${missing.join(', ')}. `, h('a', { href: '#/company' }, 'Open settings')) : null,
     h('div', { class: 'tiles' },
       tile('Active employees', d.counts.employees), tile('PF members', d.counts.pfMembers), tile('ESI members', d.counts.esiMembers),
-      tile('Monthly gross (fixed)', inr(d.counts.monthlyCtc)), tile('Pending leave', d.counts.pendingLeaves), tile('Open tickets', d.counts.openTickets)),
+      tile('Monthly gross (fixed)', inr(d.counts.monthlyCtc)), tile('Pending leave', d.counts.pendingLeaves), tile('Open tickets', d.counts.openTickets),
+      d.counts.claimsToApprove ? h('a', { class: 'tile', href: '#/claims', style: 'text-decoration:none;color:inherit;border-color:#fcd34d' }, h('div', { class: 'k' }, canEdit() ? 'Claims to check & approve' : 'Claims waiting for HR'), h('div', { class: 'v' }, d.counts.claimsToApprove)) : null),
     h('div', { class: 'grid two' },
       h('div', { class: 'card' }, h('h2', {}, lr ? `Last payroll — ${monthLabel(lr.month)}` : 'Last payroll'),
         lr ? h('div', { class: 'kv' },
@@ -1546,7 +1547,19 @@ PAGES.claims = async () => {
     ], c);
     const sug = c.suggestion || {};
     const ocrBox = h('pre', { style: 'white-space:pre-wrap;font-size:11px;background:#f9fafb;padding:8px;border-radius:6px;max-height:200px;overflow:auto', hidden: true });
-    const canDecide = ['submitted', 'approved'].includes(c.status);
+    const canDecide = canEdit() && ['submitted', 'approved'].includes(c.status);
+    // Checklist the approver must tick against the bill before approving.
+    const needChecks = canEdit() && c.status === 'submitted';
+    const ticks = {};
+    const checkNode = needChecks ? h('div', { class: 'card', style: 'padding:10px 12px;margin:8px 0;background:#fffbeb;border-color:#fcd34d' },
+      h('strong', {}, 'Before approving, check the bill / screenshot:'),
+      [...meta.checks, ...((c.warnings || []).length ? [{ key: 'warningsSeen', label: `I have looked into the warning${c.warnings.length > 1 ? 's' : ''} above` }] : [])].map((k) => {
+        const id = `chk-${k.key}-${c.id}`;
+        return h('label', { for: id, style: 'display:flex;gap:8px;align-items:flex-start;margin-top:8px;cursor:pointer;font-weight:normal' },
+          h('input', { id, type: 'checkbox', style: 'margin-top:3px;flex:none', onchange: (e) => { ticks[k.key] = e.target.checked; } }), h('span', {}, k.label));
+      })) : null;
+    const checkedNote = c.checks ? h('p', { class: 'help' }, `✓ Bill checked and approved by ${c.checks.by} on ${dmy(c.checks.at.slice(0, 10))}${c.checks.warningsSeen.length ? ' (warnings reviewed)' : ''}.`)
+      : c.status === 'submitted' && !canEdit() ? h('p', { class: 'help' }, 'Waiting for HR (master or staff login) to check the bill and approve.') : null;
     modal({
       title: `${c.claimNo} — ${c.employeeName}`,
       body: h('div', { class: 'grid two' },
@@ -1556,17 +1569,21 @@ PAGES.claims = async () => {
           h('p', {}, claimPill(c), ' ', h('span', { class: 'help' }, `Submitted by ${c.submittedBy} on ${dmy(c.createdAt.slice(0, 10))}`)),
           sug.source ? h('p', { class: 'help' }, `${SOURCE_NOTE[sug.source] || ''}${sug.amount ? ` · read amount ₹${sug.amount}` : ''}`) : null,
           (c.warnings || []).length ? h('div', { class: 'notice' }, c.warnings.join(' ')) : null,
-          f.node,
-          h('p', { class: 'help' }, 'Approving teaches the system: next time this vendor appears, the same type of expense and purpose are suggested.'))),
-      readOnly: !canEdit() && !isClient(),
+          f.node, checkedNote, checkNode,
+          canEdit() ? h('p', { class: 'help' }, 'Approving teaches the system: next time this vendor appears, the same type of expense and purpose are suggested.') : null)),
+      readOnly: !canEdit(),
       left: [
         ...(canEdit() && c.status !== 'paid' ? [{ label: 'Delete', cls: 'btn-danger', onClick: () => confirmBox(`Delete claim ${c.claimNo} and its receipt?`, async () => { await capi('DELETE', `/claims/${c.id}`); render(); }), close: true }] : []),
         ...(canEdit() && ['approved', 'rejected'].includes(c.status) ? [{ label: 'Undo decision', onClick: async () => { await capi('POST', `/claims/${c.id}/undo`); toast('Back to waiting for approval.'); render(); } }] : []),
         ...(canEdit() && c.status === 'approved' ? [{ label: 'Mark paid directly', onClick: async () => { await capi('POST', `/claims/${c.id}/mark-paid`, {}); toast('Marked as paid (outside payroll).'); render(); } }] : [])
       ],
       actions: canDecide ? [
-        { label: 'Reject', cls: 'btn-danger', onClick: async () => { await capi('POST', `/claims/${c.id}/reject`, { remark: f.read().remark }); toast('Claim rejected.'); render(); } },
-        { label: c.status === 'approved' ? 'Save' : 'Approve', cls: 'btn-primary', onClick: async () => { await capi('POST', `/claims/${c.id}/approve`, f.read()); toast(c.status === 'approved' ? 'Saved.' : 'Approved — it will be paid with the next payroll.'); render(); } }
+        { label: 'Reject', cls: 'btn-danger', onClick: async () => {
+          if (!String(f.read().remark || '').trim()) { toast('Write the reason in the Remark box first — the employee sees it.', true); return false; }
+          await capi('POST', `/claims/${c.id}/reject`, { remark: f.read().remark }); toast('Claim rejected.'); render(); } },
+        { label: c.status === 'approved' ? 'Save' : 'Checked — Approve', cls: 'btn-primary', onClick: async () => {
+          if (needChecks && checkNode.querySelectorAll('input:not(:checked)').length) { toast('Tick every check after looking at the bill, then approve.', true); checkNode.scrollIntoView({ block: 'center' }); return false; }
+          await capi('POST', `/claims/${c.id}/approve`, { ...f.read(), checks: ticks }); toast(c.status === 'approved' ? 'Saved.' : 'Approved — it will be paid with the next payroll.'); render(); } }
       ] : []
     });
   };
@@ -1745,7 +1762,7 @@ PAGES.users = async () => {
   return h('div', {}, pageHead('Users & Logins', 'Who can sign in, and what they can see.', h('button', { class: 'btn-primary', onclick: () => userModal() }, '+ Add login')),
     h('div', { class: 'info' }, h('strong', {}, 'Master'), ' — everything, incl. logins, backups, adding/deleting companies and reopening finalized payroll. ',
       h('strong', {}, 'Staff'), ' — employees, payroll, compliance files and HR desk for their companies. ',
-      h('strong', {}, 'Client'), ' — sees only their own company (payroll, payslips, reports), can record leave, raise helpdesk tickets and approve expense claims. ',
+      h('strong', {}, 'Client'), ' — sees only their own company (payroll, payslips, reports), can record leave, raise helpdesk tickets and view expense claims (approval is by master / staff only). ',
       h('strong', {}, 'Employee'), ' — one employee: uploads bill screenshots for reimbursement and tracks them. Turn on "Can claim reimbursements" on the employee first.'),
     h('div', { class: 'card' }, table([
       { label: 'Name', render: (u) => h('strong', {}, u.name, u.id === state.user.id ? ' (you)' : '') },

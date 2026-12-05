@@ -159,9 +159,21 @@ test('reimbursement claims: employee login, OCR suggestion, approval learning, p
   assert.equal(c1.data.claimNo, 'RB-0001');
   // Same screenshot twice is refused.
   assert.equal((await emp('POST', `${C}/my/claims`, claim)).status, 400);
-  // Another employee's view: client approves (correcting the category) — the system learns from it.
+  // Only master / staff approve, and only after confirming every check on the bill.
   assert.equal((await emp('POST', `${C}/claims/${c1.data.id}/approve`, {})).status, 403);
-  assert.equal((await cust('POST', `${C}/claims/${c1.data.id}/approve`, { category: 'local_conveyance' })).status, 200);
+  assert.equal((await cust('POST', `${C}/claims/${c1.data.id}/approve`, { category: 'local_conveyance' })).status, 403);
+  assert.equal((await cust('POST', `${C}/claims/${c1.data.id}/reject`, { remark: 'no' })).status, 403);
+  const meta = (await staff('GET', `${C}/claims/meta`)).data;
+  assert.equal(meta.canApprove, true);
+  const allTicked = Object.fromEntries(meta.checks.map((k) => [k.key, true]));
+  const partly = await staff('POST', `${C}/claims/${c1.data.id}/approve`, { category: 'local_conveyance', checks: { ...allTicked, amountMatches: false } });
+  assert.equal(partly.status, 400);
+  assert.match(partly.data.error, /amount matches/);
+  assert.equal((await staff('POST', `${C}/claims/${c1.data.id}/reject`, {})).status, 400); // reason needed
+  const ok = await staff('POST', `${C}/claims/${c1.data.id}/approve`, { category: 'local_conveyance', checks: allTicked });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.data.checks.by, 'Neha (staff)');
+  assert.equal(ok.data.checks.items.length, meta.checks.length);
   const learned = (await emp('POST', `${C}/my/claims/analyse`, { ocrText: 'UBER INDIA SYSTEMS PVT LTD\nTotal 210\n2 Dec 2026' })).data;
   assert.equal(learned.source, 'learned');
   assert.equal(learned.category, 'local_conveyance');

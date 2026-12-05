@@ -416,7 +416,7 @@ app.delete('/api/statutory', masterOnly, wrap(async (req, res) => {
 // All /api/c/:cid/* routes are scoped to one company the user may access.
 // Clients may read everything, and only change: record leave, raise tickets
 // and reply to tickets. Reopening a finalized payroll is master-only.
-const CLIENT_WRITES = [/^POST \/tickets$/, /^POST \/tickets\/[^/]+\/comments$/, /^POST \/leaves$/, /^POST \/claims\/[^/]+\/(approve|reject)$/, /^POST \/claims\/analyse$/];
+const CLIENT_WRITES = [/^POST \/tickets$/, /^POST \/tickets\/[^/]+\/comments$/, /^POST \/leaves$/];
 // Employees may only use their self-service routes (and view their own receipt images).
 const EMPLOYEE_ROUTES = [/^(GET|POST) \/my\/(info|claims|claims\/analyse)$/, /^GET \/my\/payslips(\/[^/]+\.pdf)?$/, /^DELETE \/my\/claims\/[^/]+$/, /^GET \/files\/[^/]+$/];
 const MASTER_WRITES = [/^POST \/runs\/[^/]+\/reopen$/];
@@ -1043,7 +1043,7 @@ async function createClaim(req, employeeId) {
 
 const publicClaim = (c) => { const { ocrText, ...rest } = c; return { ...rest, categoryLabel: expenses.categoryOf(c.category).label, ledger: expenses.categoryOf(c.category).ledger }; };
 
-scoped.get('/claims/meta', (req, res) => res.json({ categories: expenses.CATEGORIES }));
+scoped.get('/claims/meta', (req, res) => res.json({ categories: expenses.CATEGORIES, checks: CLAIM_CHECKS, canApprove: req.user.role === 'master' || req.user.role === 'staff' }));
 
 scoped.post('/claims/analyse', wrap(async (req, res) => res.json(await analyseFor(req, (req.body || {}).employeeId))));
 
@@ -1070,11 +1070,29 @@ async function loadClaim(req) {
   return c;
 }
 
+// Claims are approved only by the master or staff, and only after the
+// approver confirms each check against the bill / screenshot.
+const CLAIM_CHECKS = [
+  { key: 'billSeen', label: 'I opened the bill / screenshot and it is clear and readable' },
+  { key: 'amountMatches', label: 'The amount matches the bill' },
+  { key: 'detailsMatch', label: 'The date, vendor and payment details match the bill' },
+  { key: 'genuine', label: 'It is a genuine business expense, within policy, and not claimed before' }
+];
+
 scoped.post('/claims/:id/approve', wrap(async (req, res) => {
   const c = await loadClaim(req);
   if (!['submitted', 'approved'].includes(c.status)) throw bad(`This claim is already ${c.status}.`);
-  const fields = cleanClaimFields(req.body || {});
-  const next = { ...c, ...fields, status: 'approved', approvedBy: req.user.name, approvedAt: store.now(), remark: (req.body || {}).remark || '' };
+  const body = req.body || {};
+  let checks = c.checks || null;
+  if (c.status === 'submitted') {
+    const ticked = body.checks || {};
+    const missing = CLAIM_CHECKS.filter((k) => ticked[k.key] !== true);
+    if (missing.length) throw bad(`Check the bill before approving — not confirmed yet: ${missing.map((k) => k.label.replace(/^I opened/, 'opened')).join('; ')}.`);
+    if ((c.warnings || []).length && ticked.warningsSeen !== true) throw bad(`This claim has warnings (${c.warnings.join(' ')}) — confirm you have looked into them.`);
+    checks = { items: CLAIM_CHECKS.map((k) => k.label), warningsSeen: (c.warnings || []).length ? c.warnings : [], by: req.user.name, role: req.user.role, at: store.now() };
+  }
+  const fields = cleanClaimFields(body);
+  const next = { ...c, ...fields, status: 'approved', checks, approvedBy: c.status === 'approved' ? c.approvedBy : req.user.name, approvedAt: c.status === 'approved' ? c.approvedAt : store.now(), remark: body.remark || '' };
   if (!next.amount || !next.expenseDate) throw bad('Amount and expense date are needed to approve.');
   const saved = await store.update('claims', c.id, next);
   // Learn: vendor → category / purpose, so next month it is recognised.
@@ -1090,6 +1108,7 @@ scoped.post('/claims/:id/approve', wrap(async (req, res) => {
 scoped.post('/claims/:id/reject', wrap(async (req, res) => {
   const c = await loadClaim(req);
   if (c.status === 'paid') throw bad('This claim has already been paid.');
+  if (!String((req.body || {}).remark || '').trim()) throw bad('Write the reason for rejecting in the remark, so the employee knows what to fix.');
   res.json(publicClaim(await store.update('claims', c.id, { status: 'rejected', rejectedBy: req.user.name, rejectedAt: store.now(), remark: (req.body || {}).remark || '' })));
 }));
 
@@ -1104,7 +1123,7 @@ scoped.post('/claims/:id/undo', wrap(async (req, res) => {
   const c = await loadClaim(req);
   if (c.status === 'paid' && c.paidVia === 'payroll') throw bad(`Paid with the ${c.paidMonth} payroll — reopen that payroll first.`);
   res.json(publicClaim(await store.update('claims', c.id, (cur) => {
-    const { approvedBy, approvedAt, rejectedBy, rejectedAt, paidVia, paidOn, paidMonth, paidBy, ...rest } = cur;
+    const { approvedBy, approvedAt, rejectedBy, rejectedAt, paidVia, paidOn, paidMonth, paidBy, checks, ...rest } = cur;
     return { ...rest, status: 'submitted' };
   })));
 }));
@@ -1873,6 +1892,7 @@ scoped.get('/dashboard', wrap(async (req, res) => {
       pfMembers: active.filter((e) => e.pfApplicable).length,
       esiMembers: active.filter((e) => e.esiApplicable).length,
       pendingLeaves: leaves.filter((l) => l.status === 'pending').length,
+      claimsToApprove: (await store.list('claims', (c) => c.companyId === req.company.id && c.status === 'submitted')).length,
       openTickets: tickets.filter((t) => t.status === 'open' || t.status === 'in_progress').length,
       activeLoans: loans.filter((l) => l.amount - loanRecovered(l) > 0).length,
       monthlyCtc: active.reduce((s, e) => s + engine.monthlyFixedGross(e), 0)
