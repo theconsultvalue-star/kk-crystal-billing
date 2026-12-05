@@ -282,6 +282,85 @@ test('joining and exit documents: secure link, email fallback, WhatsApp', async 
   assert.equal(log.length, 2);
 });
 
+test('documents on file: upload, checks, ZIP, email any mix incl. salary structure', async () => {
+  const C = `/api/c/${ids.c2}`;
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const fakePdf = `data:application/pdf;base64,${Buffer.from('not really a pdf').toString('base64')}`;
+  const realPdf = `data:application/pdf;base64,${Buffer.from('%PDF-1.4\n%%EOF').toString('base64')}`;
+  assert.equal((await staff('POST', `${C}/employees/${ids.meera}/files`, { type: 'aadhaar', data: fakePdf })).status, 400);
+  const a = await staff('POST', `${C}/employees/${ids.meera}/files`, { type: 'aadhaar', data: realPdf, fileName: 'aadhar scan.pdf' });
+  assert.equal(a.status, 200);
+  assert.equal(a.data.stage, 'joining');
+  assert.equal(a.data.fileName, 'S1_Aadhaar_card.pdf');
+  const photo = await staff('POST', `${C}/employees/${ids.meera}/files`, { type: 'photo', data: png });
+  assert.equal(photo.status, 200);
+  assert.equal((await staff('POST', `${C}/employees/${ids.meera}/files`, { type: 'resignation', data: realPdf })).data.stage, 'exit');
+  assert.equal((await cust('POST', `/api/c/${ids.c1}/employees/${ids.e1}/files`, { type: 'pan', data: realPdf })).status, 403);
+  const list = (await staff('GET', `${C}/employees/${ids.meera}/files`)).data;
+  assert.equal(list.length, 3);
+  const one = await fetch(`${base}${C}/employees/${ids.meera}/files/${photo.data.id}`);
+  assert.equal(one.status, 401); // needs login
+  const zipRes = await staff('GET', `${C}/employees/${ids.meera}/files.zip?stage=joining`);
+  assert.equal(zipRes.status, 200);
+  assert.match(zipRes.data, /Joining\/S1_Aadhaar_card\.pdf/);
+  assert.doesNotMatch(zipRes.data, /Exit\//);
+  // Email a mix: salary structure + Aadhaar on file, to someone other than the employee.
+  const info = (await staff('GET', `${C}/employees/${ids.meera}/documents`)).data;
+  const keys = info.packs.custom.docs.map((d) => d.key);
+  assert.ok(keys.includes('salary_structure') && keys.includes(`upload:${a.data.id}`));
+  const sent = await staff('POST', `${C}/employees/${ids.meera}/documents/send`, { pack: 'custom', docs: ['salary_structure', `upload:${a.data.id}`, 'upload:not-mine'], to: 'bank@example.com', subject: 'Docs', message: 'Hi' });
+  assert.equal(sent.status, 200);
+  const page = await (await fetch(sent.data.link)).text();
+  assert.match(page, /Salary Structure/);
+  assert.match(page, /Aadhaar card/);
+  assert.equal((await staff('DELETE', `${C}/employees/${ids.meera}/files/${photo.data.id}`)).status, 200);
+  assert.equal((await staff('GET', `${C}/employees/${ids.meera}/files`)).data.length, 2);
+});
+
+test('payslips emailed to everyone after checks, with optional password', async () => {
+  const http = require('http');
+  const got = [];
+  const mock = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => { got.push(JSON.parse(body)); res.writeHead(201, { 'Content-Type': 'application/json' }); res.end('{"messageId":"x"}'); });
+  });
+  await new Promise((r) => mock.listen(0, r));
+  Object.assign(process.env, { BREVO_API_KEY: 'test', MAIL_FROM: 'hr@example.com', BREVO_API_URL: `http://localhost:${mock.address().port}/`, PAYSLIP_EMAIL_GAP_MS: '0' });
+  try {
+    const C = `/api/c/${ids.c2}`;
+    const runs = (await staff('GET', `${C}/runs`)).data;
+    const nov = runs.find((r) => r.month === '2026-11');
+    const dec = runs.find((r) => r.month === '2026-12');
+    assert.equal((await staff('POST', `${C}/runs/${dec.id}/payslip-email`, {})).status, 400); // draft
+    const pan = (await staff('GET', `${C}/runs/${nov.id}/payslip-email?password=pan`)).data;
+    assert.equal(pan.ready, 0);
+    assert.match(pan.rows[0].reasons.join(), /PAN missing/);
+    await staff('PUT', `${C}/employees/${ids.meera}`, { dob: '1995-07-04' });
+    const check = (await staff('GET', `${C}/runs/${nov.id}/payslip-email?password=dob`)).data;
+    assert.equal(check.ready, 1);
+    assert.equal((await cust('POST', `/api/c/${ids.c1}/runs/${ids.run}/payslip-email`, {})).status, 403);
+    const start = await staff('POST', `${C}/runs/${nov.id}/payslip-email`, { password: 'dob', message: 'Dear {name}, your payslip.' });
+    assert.equal(start.status, 200);
+    for (let i = 0; i < 50 && (await staff('GET', `${C}/runs/${nov.id}/payslip-email`)).data.job.running; i++) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(got.length, 1);
+    assert.equal(got[0].to[0].email, 'meera@example.com');
+    assert.match(got[0].textContent, /Dear Meera, your payslip/);
+    assert.match(got[0].textContent, /DDMMYYYY/);
+    const att = Buffer.from(got[0].attachment[0].content, 'base64');
+    assert.equal(got[0].attachment[0].name, 'Payslip_S1_2026-11.pdf');
+    assert.match(att.toString('latin1'), /\/Encrypt/);
+    // Not sent twice unless asked.
+    const after = (await staff('GET', `${C}/runs/${nov.id}/payslip-email?password=dob`)).data;
+    assert.equal(after.ready, 0);
+    assert.match(after.rows[0].reasons.join(), /Already emailed/);
+    assert.equal((await staff('GET', `${C}/runs/${nov.id}/payslip-email?password=dob&resend=1`)).data.ready, 1);
+  } finally {
+    for (const k of ['BREVO_API_KEY', 'MAIL_FROM', 'BREVO_API_URL', 'PAYSLIP_EMAIL_GAP_MS']) delete process.env[k];
+    mock.close();
+  }
+});
+
 test('only master manages users, companies and backups', async () => {
   assert.equal((await staff('GET', '/api/users')).status, 403);
   assert.equal((await staff('POST', '/api/companies', { name: 'Nope' })).status, 403);

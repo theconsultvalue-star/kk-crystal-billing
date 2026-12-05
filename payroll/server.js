@@ -12,6 +12,7 @@ const pdf = require('./pdf');
 const expenses = require('./expenses');
 const SalaryCalc = require('./public/salary.js');
 const docs = require('./docs');
+const { zip } = require('./zip');
 
 const app = express();
 const PORT = process.env.PORT || process.env.PAYROLL_PORT || 4322;
@@ -33,7 +34,7 @@ app.use((req, res, next) => {
 
 const jsonSmall = express.json({ limit: '5mb' });
 const jsonLarge = express.json({ limit: '100mb' });
-app.use((req, res, next) => (req.path === '/api/restore' ? jsonLarge : jsonSmall)(req, res, next));
+app.use((req, res, next) => (req.path === '/api/restore' || /\/employees\/[^/]+\/files$/.test(req.path) ? jsonLarge : jsonSmall)(req, res, next));
 app.use(express.static(path.join(__dirname, 'public')));
 // Text recognition (OCR) runs in the user's browser; serve its files from here.
 const vendor = (pkgPath) => path.dirname(require.resolve(pkgPath));
@@ -72,7 +73,7 @@ app.get('/d/:token', wrap(async (req, res) => {
   res.set('Cache-Control', 'no-store').set('X-Robots-Tag', 'noindex');
   if (!share) return res.status(404).type('html').send('<!doctype html><meta name="viewport" content="width=device-width"><p style="font-family:Arial;padding:24px">This link has expired or is not valid. Please ask HR to send it again.</p>');
   const e = docs.escapeHtml;
-  const items = share.files.map((f) => `<li><a href="/d/${share.token}/${f.fileId}">${e(f.title)}</a> (PDF)</li>`).join('');
+  const items = share.files.map((f) => `<li><a href="/d/${share.token}/${f.fileId}">${e(f.title)}</a> (${/\.pdf$/i.test(f.name) ? 'PDF' : 'image'})</li>`).join('');
   res.type('html').send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Documents</title></head>
 <body style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;padding:24px;line-height:1.6">
 <h2 style="margin-bottom:4px">${e(share.companyName)}</h2><p style="color:#555;margin-top:0">${e(share.packTitle)} for ${e(share.employeeName)}</p>
@@ -84,7 +85,7 @@ app.get('/d/:token/:fid', wrap(async (req, res) => {
   if (!f) throw notFound();
   const file = await store.getFile(f.fileId);
   if (!file) throw notFound();
-  res.set('Cache-Control', 'no-store').type('application/pdf').set('Content-Disposition', `inline; filename="${f.name}"`).send(file.data);
+  res.set('Cache-Control', 'no-store').type(file.mime || 'application/pdf').set('Content-Disposition', `inline; filename="${String(f.name).replace(/[^\w. -]+/g, '_')}"`).send(file.data);
 }));
 
 // Changes must come from the app itself (blocks cross-site form posts).
@@ -145,6 +146,7 @@ app.get('/api/meta', (req, res) => {
     limitFields: engine.LIMIT_FIELDS,
     defaultSalaryTemplate: SalaryCalc.DEFAULT_TEMPLATE,
     docPacks: docs.PACKS,
+    fileTypes: docs.FILE_TYPES,
     defaultTemplates: pdf.DEFAULT_TEMPLATES
   });
 });
@@ -504,7 +506,9 @@ function cleanEmployee(body) {
     e.leaveOpening = lo;
   }
   for (const k of ['vpfPercent', 'taxDeductions', 'reimbursementLimit']) if (k in e) e[k] = Number(e[k]) || 0;
-  for (const k of ['fatherName', 'motherName', 'spouseName']) if (k in e) e[k] = String(e[k] ?? '').trim();
+  if (e.permanentSameAsCurrent) e.permanentAddress = e.address ?? e.permanentAddress;
+  delete e.permanentSameAsCurrent;
+  for (const k of ['fatherName', 'motherName', 'spouseName', 'address', 'permanentAddress']) if (k in e) e[k] = String(e[k] ?? '').trim();
   if ('category' in e) e.category = CATEGORY_ALIASES[String(e.category || '').trim().toLowerCase()] || pickOption(EMP_OPTIONS.category, e.category);
   for (const k of ['maritalStatus', 'religion']) if (k in e) e[k] = pickOption(EMP_OPTIONS[k], e[k]);
   if ('bloodGroup' in e) e.bloodGroup = pickOption(EMP_OPTIONS.bloodGroup, normBloodGroup(e.bloodGroup));
@@ -670,7 +674,7 @@ scoped.delete('/employees/:id', wrap(async (req, res) => {
 }));
 
 // CSV import
-const IMPORT_COLUMNS = ['code', 'name', 'gender', 'dob', 'fatherName', 'motherName', 'spouseName', 'maritalStatus', 'bloodGroup', 'religion', 'category', 'doj', 'designation', 'department', 'email', 'phone', 'address', 'pan', 'aadhaar', 'uan', 'pfJoinDate', 'esiNumber', 'esiJoinDate', 'bankName', 'bankAccount', 'bankIfsc', ...engine.FIXED_COMPONENTS.map((c) => c.key), 'pfApplicable', 'esiApplicable', 'ptApplicable', 'taxRegime', 'nomineeName', 'nomineeRelation', 'nomineeDob', 'nomineeShare'];
+const IMPORT_COLUMNS = ['code', 'name', 'gender', 'dob', 'fatherName', 'motherName', 'spouseName', 'maritalStatus', 'bloodGroup', 'religion', 'category', 'doj', 'designation', 'department', 'email', 'phone', 'address', 'permanentAddress', 'pan', 'aadhaar', 'uan', 'pfJoinDate', 'esiNumber', 'esiJoinDate', 'bankName', 'bankAccount', 'bankIfsc', ...engine.FIXED_COMPONENTS.map((c) => c.key), 'pfApplicable', 'esiApplicable', 'ptApplicable', 'taxRegime', 'nomineeName', 'nomineeRelation', 'nomineeDob', 'nomineeShare'];
 const IMPORT_DATES = ['dob', 'doj', 'pfJoinDate', 'esiJoinDate', 'nomineeDob'];
 
 function parseCsv(text) {
@@ -714,14 +718,14 @@ scoped.get('/employees/export.csv', wrap(async (req, res) => {
   const maxNom = Math.max(1, ...emps.map((e) => (e.nominees || []).length));
   const gender = { M: 'Male', F: 'Female', O: 'Other' };
   const header = ['Emp Code', 'Name', 'Gender', 'Date of Birth', "Father's Name", "Mother's Name", "Spouse's Name", 'Marital Status', 'Blood Group', 'Religion', 'Category',
-    'Mobile', 'Email', 'Address', 'Aadhaar', 'PAN', 'Designation', 'Department', 'Location', 'Date of Joining', 'Exit Date', 'Exit Reason',
+    'Mobile', 'Email', 'Current Address', 'Permanent Address', 'Aadhaar', 'PAN', 'Designation', 'Department', 'Location', 'Date of Joining', 'Exit Date', 'Exit Reason',
     'PF Applicable', 'UAN', 'PF Member ID', 'PF Joining Date', 'ESI Applicable', 'ESI IP No', 'ESI Joining Date',
     'Bank', 'Account No', 'IFSC', ...engine.FIXED_COMPONENTS.map((c) => c.label), 'Monthly Gross'];
   for (let i = 1; i <= maxNom; i++) header.push(`Nominee ${i} Name`, `Nominee ${i} Relationship`, `Nominee ${i} DOB`, `Nominee ${i} Share %`, `Nominee ${i} Mobile`, `Nominee ${i} Address`);
   const yn = (b) => (b ? 'Y' : 'N');
   const rows = emps.map((e) => {
     const row = [e.code, e.name, gender[e.gender] || e.gender || '', e.dob, e.fatherName, e.motherName, e.spouseName, e.maritalStatus, e.bloodGroup, e.religion, e.category,
-      e.phone, e.email, e.address, e.aadhaar, e.pan, e.designation, e.department, e.location, e.doj, e.exitDate, e.exitReason,
+      e.phone, e.email, e.address, e.permanentAddress || e.address, e.aadhaar, e.pan, e.designation, e.department, e.location, e.doj, e.exitDate, e.exitReason,
       yn(e.pfApplicable), e.uan, e.pfNumber, e.pfApplicable ? (e.pfJoinDate || e.doj) : '', yn(e.esiApplicable), e.esiNumber, e.esiApplicable ? (e.esiJoinDate || e.doj) : '',
       e.bankName, e.bankAccount, e.bankIfsc, ...engine.FIXED_COMPONENTS.map((c) => (e.salary || {})[c.key] || 0), engine.monthlyFixedGross(e)];
     for (let i = 0; i < maxNom; i++) {
@@ -1410,8 +1414,15 @@ scoped.get('/runs/:rid/export/:file', wrap(async (req, res) => {
 scoped.get('/runs/:rid/payslips.pdf', wrap(async (req, res) => {
   const run = await runForExport(req);
   const picked = req.query.employee ? run.rows.filter((r) => r.employeeId === req.query.employee) : run.rows;
-  // Each claim paid with this salary appears on the payslip.
-  const claims = new Map((await store.list('claims', (c) => c.companyId === req.company.id)).map((c) => [c.id, c]));
+  const rows = await withClaimLines(req.company, picked);
+  const buf = await pdf.payslipsPdf(req.company, run, rows);
+  const name = rows.length === 1 ? `Payslip_${rows[0].emp.code}_${run.month}.pdf` : `${fileBase(req.company, run, 'Payslips')}.pdf`;
+  res.type('application/pdf').set('Content-Disposition', `inline; filename="${name}"`).send(buf);
+}));
+
+// Each claim paid with this salary appears on the payslip.
+async function withClaimLines(company, picked) {
+  const claims = new Map((await store.list('claims', (c) => c.companyId === company.id)).map((c) => [c.id, c]));
   const rows = picked.map((r) => ({ ...r, claims: (r.claimIds || []).map((id) => claims.get(id)).filter(Boolean)
     .map((c) => ({ label: `${c.claimNo} · ${expenses.categoryOf(c.category).label}${c.merchant ? ` · ${c.merchant}` : ''} (${String(c.expenseDate || '').split('-').reverse().join('-')})`, amount: Number(c.amount) })) }));
   // Claim amounts carry paise; payroll pays whole rupees, so balance the last line.
@@ -1419,9 +1430,109 @@ scoped.get('/runs/:rid/payslips.pdf', wrap(async (req, res) => {
     const diff = (r.result.earnings.reimbursement || 0) - r.claims.reduce((s, c) => s + c.amount, 0);
     if (r.claims.length && Math.abs(diff) > 0.001) r.claims.push({ label: 'Rounding off', amount: Math.round(diff * 100) / 100 });
   }
-  const buf = await pdf.payslipsPdf(req.company, run, rows);
-  const name = rows.length === 1 ? `Payslip_${rows[0].emp.code}_${run.month}.pdf` : `${fileBase(req.company, run, 'Payslips')}.pdf`;
-  res.type('application/pdf').set('Content-Disposition', `inline; filename="${name}"`).send(buf);
+  return rows;
+}
+
+// ---------------------------------------------------------------- email payslips to everyone
+// Checks first, then sends one email per employee in the background. Progress
+// and results are saved on the run, so a page refresh or a re-send is safe.
+const PAYSLIP_PASSWORDS = {
+  none: { label: 'No password' },
+  pan: { label: 'PAN in capitals (e.g. ABCDE1234F)', of: (e) => (/^[A-Z]{5}\d{4}[A-Z]$/.test((e.pan || '').toUpperCase()) ? e.pan.toUpperCase() : null), missing: 'PAN missing — needed as the PDF password' },
+  dob: { label: 'Date of birth as DDMMYYYY (e.g. 05091990)', of: (e) => (DATE_RE.test(e.dob || '') ? e.dob.split('-').reverse().join('') : null), missing: 'Date of birth missing — needed as the PDF password' }
+};
+const payslipJobs = new Map();
+
+async function payslipCheck(req, run, { password = 'none', resend = false } = {}) {
+  const employees = new Map((await store.list('employees', (e) => e.companyId === req.company.id)).map((e) => [e.id, e]));
+  const sent = run.payslipEmails || {};
+  const emailCount = {};
+  for (const row of run.rows) {
+    const e = employees.get(row.employeeId) || row.emp;
+    const em = String(e.email || '').trim().toLowerCase();
+    if (em) emailCount[em] = (emailCount[em] || 0) + 1;
+  }
+  const rows = run.rows.map((row) => {
+    const e = employees.get(row.employeeId) || row.emp;
+    const email = String(e.email || '').trim();
+    const reasons = [], notes = [];
+    if (!email) reasons.push('No email in employee details');
+    else if (!EMAIL_RE.test(email)) reasons.push(`Email "${email}" looks wrong`);
+    else if (emailCount[email.toLowerCase()] > 1) reasons.push(`Same email as another employee (${email}) — fix before sending`);
+    if (row.result.net <= 0) reasons.push('Net pay is zero or less');
+    const pw = PAYSLIP_PASSWORDS[password];
+    if (pw && pw.of && !pw.of(e)) reasons.push(pw.missing);
+    const last = sent[row.employeeId];
+    if (last && last.ok && !resend) reasons.push(`Already emailed on ${last.at.slice(0, 10).split('-').reverse().join('-')}`);
+    if (last && !last.ok) notes.push(`Last attempt failed: ${last.error}`);
+    if (row.result.warnings.length) notes.push(...row.result.warnings);
+    return { employeeId: row.employeeId, code: e.code, name: e.name, email, net: row.result.net, ready: !reasons.length, reasons, notes, last: last || null };
+  });
+  return {
+    month: run.month, status: run.status, finalized: run.status === 'finalized', emailConfigured: docs.emailConfigured(),
+    password, passwords: Object.entries(PAYSLIP_PASSWORDS).map(([k, v]) => ({ key: k, label: v.label })),
+    ready: rows.filter((r) => r.ready).length, skipped: rows.filter((r) => !r.ready).length, rows,
+    job: payslipJobs.get(run.id) || null
+  };
+}
+
+scoped.get('/runs/:rid/payslip-email', wrap(async (req, res) => {
+  const run = await loadRun(req);
+  res.json(await payslipCheck(req, run, { password: req.query.password || req.company.payslipPassword || 'none', resend: req.query.resend === '1' }));
+}));
+
+scoped.post('/runs/:rid/payslip-email', wrap(async (req, res) => {
+  const run = await loadRun(req);
+  const b = req.body || {};
+  if (run.status !== 'finalized') throw bad('Finalize the payroll before emailing payslips, so nobody gets a draft.');
+  if (!docs.emailConfigured()) throw bad('Email sending is not set up yet (Brevo key on the server) — see the setup steps in the README.');
+  const job = payslipJobs.get(run.id);
+  if (job && job.running) throw bad('Payslips for this month are already being sent.');
+  const password = PAYSLIP_PASSWORDS[b.password] ? b.password : 'none';
+  const check = await payslipCheck(req, run, { password, resend: !!b.resend });
+  const chosen = Array.isArray(b.employeeIds) ? new Set(b.employeeIds) : null;
+  const targets = check.rows.filter((r) => r.ready && (!chosen || chosen.has(r.employeeId)));
+  if (!targets.length) throw bad('Nobody is ready to receive a payslip — see the reasons in the list.');
+  await store.update('companies', req.company.id, (c) => ({ ...c, payslipPassword: password }));
+  const company = req.company;
+  const month = pdf.monthLabel(run.month);
+  const subject = String(b.subject || `Payslip for ${month} — ${company.name}`).slice(0, 200);
+  const message = String(b.message || '').slice(0, 3000);
+  const state = { running: true, total: targets.length, done: 0, sent: 0, failed: 0, startedAt: store.now(), by: req.user.name };
+  payslipJobs.set(run.id, state);
+  audit(req, `started emailing ${targets.length} payslips for ${run.month}`);
+  res.json(state);
+
+  // Runs after the response; one email at a time keeps within the provider's limits.
+  (async () => {
+    const employees = new Map((await store.list('employees', (e) => e.companyId === company.id)).map((e) => [e.id, e]));
+    for (const t of targets) {
+      const row = run.rows.find((r) => r.employeeId === t.employeeId);
+      const emp = employees.get(t.employeeId) || row.emp;
+      let result;
+      try {
+        const [withClaims] = await withClaimLines(company, [row]);
+        const pw = PAYSLIP_PASSWORDS[password].of ? PAYSLIP_PASSWORDS[password].of(emp) : null;
+        const buffer = await pdf.payslipsPdf(company, run, [withClaims], { password: pw });
+        const text = `${message ? `${message.replace(/\{name\}/g, emp.name)}\n\n` : `Dear ${emp.name},\n\nPlease find attached your payslip for ${month}.\n\n`}` +
+          (pw ? `The PDF is protected: open it with ${password === 'pan' ? 'your PAN in capital letters' : 'your date of birth as DDMMYYYY'}.\n\n` : '') +
+          `Regards,\n${company.signatory || 'HR'}\n${company.name}`;
+        await docs.sendEmail({ to: t.email, toName: emp.name, replyTo: company.email || undefined, subject, text,
+          attachments: [{ name: `Payslip_${emp.code}_${run.month}.pdf`, buffer }] });
+        result = { ok: true, at: store.now(), to: t.email, by: state.by };
+        state.sent++;
+      } catch (err) {
+        result = { ok: false, at: store.now(), to: t.email, error: err.message, by: state.by };
+        state.failed++;
+      }
+      state.done++;
+      await store.update('runs', run.id, (cur) => ({ ...cur, payslipEmails: { ...(cur.payslipEmails || {}), [t.employeeId]: result } }));
+      await new Promise((r) => setTimeout(r, Number(process.env.PAYSLIP_EMAIL_GAP_MS ?? 150)));
+    }
+    state.running = false;
+    state.finishedAt = store.now();
+    await store.append('audit', { at: store.now(), userId: null, username: state.by, role: '', action: `emailed payslips for ${run.month}: ${state.sent} sent, ${state.failed} failed`, ip: '' }, 20000);
+  })().catch((err) => { state.running = false; state.error = err.message; });
 }));
 
 // ---------------------------------------------------------------- letters & F&F
@@ -1464,11 +1575,112 @@ function docTitle(company, key) {
   return t ? t.title : key;
 }
 
+// ---------------------------------------------------------------- employee documents on file
+const FILE_MIMES = { 'application/pdf': 'pdf', 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
+const MAX_FILE = 10 * 1024 * 1024;
+const fileTypeOf = (key) => docs.FILE_TYPES.find((t) => t.key === key) || docs.FILE_TYPES[docs.FILE_TYPES.length - 1];
+
+async function employeeOf(req, id) {
+  const emp = await store.get('employees', id);
+  if (!emp || emp.companyId !== req.company.id) throw notFound();
+  return emp;
+}
+
+scoped.get('/employees/:eid/files', wrap(async (req, res) => {
+  await employeeOf(req, req.params.eid);
+  const list = await store.list('empDocs', (d) => d.employeeId === req.params.eid);
+  res.json(list.sort((a, b) => (b.at || '').localeCompare(a.at || '')));
+}));
+
+scoped.post('/employees/:eid/files', wrap(async (req, res) => {
+  const emp = await employeeOf(req, req.params.eid);
+  const b = req.body || {};
+  const m = /^data:([\w/+.-]+);base64,(.+)$/s.exec(String(b.data || ''));
+  if (!m || !FILE_MIMES[m[1]]) throw bad('Upload a PDF or an image (JPG / PNG / WEBP).');
+  const buf = Buffer.from(m[2], 'base64');
+  if (!buf.length) throw bad('The file is empty.');
+  if (buf.length > MAX_FILE) throw bad('The file is larger than 10 MB. Please scan at a lower resolution.');
+  // Check the content really is what it claims to be.
+  const sig = buf.subarray(0, 12).toString('latin1');
+  const ok = { 'application/pdf': sig.startsWith('%PDF'), 'image/jpeg': buf[0] === 0xff && buf[1] === 0xd8, 'image/png': sig.startsWith('\x89PNG'), 'image/webp': sig.startsWith('RIFF') && sig.slice(8, 12) === 'WEBP' }[m[1]];
+  if (!ok) throw bad('That file does not look like a real PDF or image.');
+  const type = fileTypeOf(b.type);
+  const stage = ['joining', 'exit', 'other'].includes(b.stage) ? b.stage : type.stage;
+  const ext = FILE_MIMES[m[1]];
+  const base = `${type.key === 'other' && b.note ? String(b.note) : type.label}`.replace(/[^A-Za-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 60) || 'document';
+  const fileId = await store.putFile(m[1], buf);
+  const rec = await store.insert('empDocs', {
+    companyId: req.company.id, employeeId: emp.id, type: type.key, label: type.key === 'other' && b.note ? String(b.note).slice(0, 80) : type.label,
+    stage, note: String(b.note || '').slice(0, 300), fileId, mime: m[1], size: buf.length,
+    fileName: `${emp.code}_${base}.${ext}`, originalName: String(b.fileName || '').slice(0, 120), by: req.user.name, at: store.now()
+  });
+  audit(req, `uploaded ${rec.label} for ${emp.name} (${emp.code})`);
+  res.json(rec);
+}));
+
+scoped.get('/employees/:eid/files/:did', wrap(async (req, res) => {
+  const d = await store.get('empDocs', req.params.did);
+  if (!d || d.employeeId !== req.params.eid || d.companyId !== req.company.id) throw notFound();
+  const f = await store.getFile(d.fileId);
+  if (!f) throw notFound();
+  res.set('Cache-Control', 'private, no-store').type(d.mime)
+    .set('Content-Disposition', `${req.query.download ? 'attachment' : 'inline'}; filename="${d.fileName}"`).send(f.data);
+}));
+
+scoped.delete('/employees/:eid/files/:did', wrap(async (req, res) => {
+  const d = await store.get('empDocs', req.params.did);
+  if (!d || d.employeeId !== req.params.eid || d.companyId !== req.company.id) throw notFound();
+  await store.remove('empDocs', d.id);
+  // Keep the file if a download link already sent still points to it.
+  const shared = (await store.list('docShares')).some((s) => s.files.some((f) => f.fileId === d.fileId));
+  if (!shared) await store.deleteFile(d.fileId);
+  audit(req, `deleted ${d.label} of employee ${d.employeeId}`);
+  res.json({ ok: true });
+}));
+
+// All documents on file (optionally one stage) as a ZIP, in folders by stage.
+scoped.get('/employees/:eid/files.zip', wrap(async (req, res) => {
+  const emp = await employeeOf(req, req.params.eid);
+  const stage = req.query.stage;
+  const list = await store.list('empDocs', (d) => d.employeeId === emp.id && (!stage || d.stage === stage));
+  if (!list.length) throw bad('No documents on file yet.');
+  const STAGE = { joining: 'Joining', exit: 'Exit', other: 'Other' };
+  const files = [];
+  for (const d of list) {
+    const f = await store.getFile(d.fileId);
+    if (f) files.push({ name: `${STAGE[d.stage] || 'Other'}/${d.fileName}`, data: f.data });
+  }
+  const buf = zip(files);
+  audit(req, `downloaded documents of ${emp.name} (${emp.code})`);
+  res.type('application/zip').set('Content-Disposition', `attachment; filename="${emp.code}_${emp.name.replace(/[^A-Za-z0-9]+/g, '_')}_documents${stage ? `_${stage}` : ''}.zip"`).send(buf);
+}));
+
+scoped.get('/employees/:eid/salary-structure.pdf', wrap(async (req, res) => {
+  const emp = applyCurrentSalary(await employeeOf(req, req.params.eid));
+  const buf = await pdf.salaryStructurePdf(req.company, emp, await salaryOpts(req.company, emp), currentRevisionDate(emp));
+  res.type('application/pdf').set('Content-Disposition', `inline; filename="Salary_Structure_${emp.code}.pdf"`).send(buf);
+}));
+
+function currentRevisionDate(emp) {
+  let cur = null;
+  for (const r of engine.revisionsOf(emp)) if (r.effectiveFrom <= today()) cur = r;
+  return cur ? cur.effectiveFrom : emp.doj;
+}
+
+// What can be picked under "Choose documents".
+async function customDocChoices(company, emp) {
+  const letters = Object.keys(pdf.DEFAULT_TEMPLATES).map((k) => ({ key: k, title: docTitle(company, k) }));
+  const uploads = (await store.list('empDocs', (d) => d.employeeId === emp.id))
+    .map((d) => ({ key: `upload:${d.id}`, title: `${d.label} (on file)`, upload: true, docId: d.id }));
+  return [{ key: 'salary_structure', title: 'Salary Structure' }, ...letters, { key: 'fnf', title: docs.DOC_TITLES.fnf }, ...uploads];
+}
+
 scoped.get('/employees/:eid/documents', wrap(async (req, res) => {
   const emp = await store.get('employees', req.params.eid);
   if (!emp || emp.companyId !== req.company.id) throw notFound();
   const company = req.company;
   const packs = Object.fromEntries(Object.entries(docs.PACKS).map(([k, p]) => [k, { ...p, docs: p.docs.map((d) => ({ key: d, title: docTitle(company, d) })) }]));
+  packs.custom.docs = await customDocChoices(company, emp);
   const subject = (pack) => `${company.name}: ${pack === 'exit' ? 'Exit documents' : 'Welcome — your joining documents'} (${emp.name})`;
   const message = (pack) => (pack === 'exit'
     ? `Dear ${emp.name},\n\nPlease find your exit documents from ${company.name} attached: relieving letter, experience certificate, exit undertaking and full & final settlement statement.\n\nPlease sign and return the exit undertaking.\n\nWe wish you all the best.\n\nRegards,\n${company.signatory || 'HR'}\n${company.name}`
@@ -1476,8 +1688,8 @@ scoped.get('/employees/:eid/documents', wrap(async (req, res) => {
   res.json({
     packs, emailConfigured: docs.emailConfigured(),
     to: emp.email || '', whatsapp: emp.phone || '', cc: company.docCc || '',
-    subjects: { joining: subject('joining'), exit: subject('exit') },
-    messages: { joining: message('joining'), exit: message('exit') },
+    subjects: { joining: subject('joining'), exit: subject('exit'), custom: `${company.name}: documents for ${emp.name}` },
+    messages: { joining: message('joining'), exit: message('exit'), custom: `Dear ${emp.name},\n\nPlease find the requested documents attached.\n\nRegards,\n${company.signatory || 'HR'}\n${company.name}` },
     log: (emp.documentLog || []).slice().reverse()
   });
 }));
@@ -1489,7 +1701,8 @@ scoped.post('/employees/:eid/documents/send', wrap(async (req, res) => {
   const emp = applyCurrentSalary(emp0);
   const pack = docs.PACKS[b.pack];
   if (!pack) throw bad('Choose joining or exit documents.');
-  const keys = (Array.isArray(b.docs) ? b.docs : pack.docs).filter((k) => pack.docs.includes(k));
+  const allowed = b.pack === 'custom' ? (await customDocChoices(req.company, emp)).map((d) => d.key) : pack.docs;
+  const keys = (Array.isArray(b.docs) ? b.docs : allowed).filter((k) => allowed.includes(k));
   if (!keys.length) throw bad('Choose at least one document.');
   const to = String(b.to || '').trim();
   if (to && !EMAIL_RE.test(to)) throw bad('The employee email address looks wrong.');
@@ -1500,14 +1713,26 @@ scoped.post('/employees/:eid/documents/send', wrap(async (req, res) => {
   // Build the PDFs once and keep them, so the link always shows what was sent.
   const files = [];
   for (const key of keys) {
-    let buffer;
-    if (key === 'fnf') {
-      const r = await computeFnf({ ...req, params: { ...req.params }, query: {}, body: b.fnf || {} });
-      buffer = await pdf.fnfPdf(req.company, r.emp, r.result, r.lwd);
-    } else buffer = await pdf.letterPdf(req.company, emp, key, await salaryOpts(req.company, emp));
-    const title = docTitle(req.company, key);
-    const name = `${title.replace(/[^A-Za-z0-9]+/g, '_').replace(/^_|_$/g, '')}_${emp.code}.pdf`;
-    files.push({ key, title, name, buffer, fileId: await store.putFile('application/pdf', buffer) });
+    let buffer, title, name, mime = 'application/pdf', fileId;
+    if (key.startsWith('upload:')) {
+      // A document kept on file: send it as it is.
+      const d = await store.get('empDocs', key.slice(7));
+      if (!d || d.employeeId !== emp.id) continue;
+      const f = await store.getFile(d.fileId);
+      if (!f) continue;
+      buffer = f.data; mime = d.mime; fileId = d.fileId; title = d.label; name = d.fileName;
+    } else {
+      if (key === 'fnf') {
+        const r = await computeFnf({ ...req, params: { ...req.params }, query: {}, body: b.fnf || {} });
+        buffer = await pdf.fnfPdf(req.company, r.emp, r.result, r.lwd);
+      } else if (key === 'salary_structure') {
+        buffer = await pdf.salaryStructurePdf(req.company, emp, await salaryOpts(req.company, emp), currentRevisionDate(emp));
+      } else buffer = await pdf.letterPdf(req.company, emp, key, await salaryOpts(req.company, emp));
+      title = docTitle(req.company, key);
+      name = `${title.replace(/[^A-Za-z0-9]+/g, '_').replace(/^_|_$/g, '')}_${emp.code}.pdf`;
+      fileId = await store.putFile('application/pdf', buffer);
+    }
+    files.push({ key, title, name, buffer, mime, fileId });
   }
   const token = crypto.randomBytes(32).toString('base64url');
   const expiresAt = new Date(Date.now() + 30 * 86400e3).toISOString();

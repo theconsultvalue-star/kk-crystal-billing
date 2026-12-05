@@ -161,8 +161,9 @@ function drawPayslip(doc, company, run, row) {
   doc.fontSize(7.5).fillColor('#888').text('This is a computer-generated payslip and does not require a signature.', left, y + 10, { width, align: 'center' });
 }
 
-async function payslipsPdf(company, run, rows) {
-  const doc = new PDFDocument({ size: 'A4', margin: 40 });
+async function payslipsPdf(company, run, rows, { password } = {}) {
+  // Optional password (e.g. PAN or date of birth) so only the employee can open it.
+  const doc = new PDFDocument({ size: 'A4', margin: 40, ...(password ? { userPassword: password, ownerPassword: require('crypto').randomBytes(16).toString('hex'), pdfVersion: '1.7', permissions: { printing: 'highResolution', copying: true } } : {}) });
   rows.forEach((row, i) => { if (i) doc.addPage(); drawPayslip(doc, company, run, row); });
   if (!rows.length) doc.text('No employees in this run.');
   return collect(doc);
@@ -347,7 +348,7 @@ function letterVars(company, emp) {
   const today = new Date().toISOString().slice(0, 10);
   return {
     today: fmtDate(today), name: emp.name || '', code: emp.code || '', designation: emp.designation || '',
-    department: emp.department || '', doj: fmtDate(emp.doj), exitDate: fmtDate(emp.exitDate), address: emp.address || '',
+    department: emp.department || '', doj: fmtDate(emp.doj), exitDate: fmtDate(emp.exitDate), address: emp.address || '', permanentAddress: emp.permanentAddress || emp.address || '',
     monthlyGross: inr(monthlyGross), ctcAnnual: inr(ctcAnnual), ctcWords: amountInWords(ctcAnnual),
     companyName: company.name || '', companyAddress: company.address || '',
     signatory: company.signatory || 'Authorised Signatory', signatoryTitle: company.signatoryTitle || 'Human Resources'
@@ -367,32 +368,48 @@ async function letterPdf(company, emp, type, salaryOpts = {}) {
   if (type === 'offer' || type === 'appointment') {
     doc.addPage();
     companyHeader(doc, company, 'Annexure — Salary Structure');
-    const s = SalaryCalc.describe(emp.salary || {}, salaryOpts);
-    const line = (label, m, bold, indent) => {
-      const y = doc.y;
-      doc.font(bold ? 'Helvetica-Bold' : 'Helvetica').text(label, indent ? 92 : 80, y, { width: 170 });
-      doc.text(inr(m), 260, y, { width: 100, align: 'right' }); doc.text(inr(m * 12), 380, y, { width: 100, align: 'right' });
-      doc.moveDown(0.35);
-    };
-    const head = (label) => { doc.moveDown(0.3).font('Helvetica-Bold').fillColor('#555').fontSize(9).text(label, 80); doc.fillColor('#111').fontSize(10).moveDown(0.2); };
-    doc.fontSize(10).font('Helvetica-Bold');
-    let y = doc.y;
-    doc.text('Component', 80, y); doc.text('Monthly (Rs)', 260, y, { width: 100, align: 'right' }); doc.text('Annual (Rs)', 380, y, { width: 100, align: 'right' });
-    doc.moveDown(0.5);
-    head('Earnings');
-    FIXED_COMPONENTS.forEach((c) => { const v = Number((emp.salary || {})[c.key] || 0); if (v) line(c.label, v, false, true); });
-    line('Gross Salary', s.gross, true);
-    head('Employer contributions (part of CTC)');
-    line('PF — employer share (12%)', s.employer.pf, false, true);
-    if (s.employer.esi) line('ESI — employer share', s.employer.esi, false, true);
-    if (s.employer.gratuity) line('Gratuity', s.employer.gratuity, false, true);
-    line('Cost to Company (CTC)', s.gross + s.employer.total, true);
-    head('Deductions from salary');
-    line('PF — employee share (12%)', s.employee.pf, false, true);
-    if (s.employee.esi) line('ESI — employee share (0.75%)', s.employee.esi, false, true);
-    line('Take-home before Professional Tax / TDS', s.netMonthly, true);
-    doc.moveDown(1).font('Helvetica').fontSize(8.5).fillColor('#555').text('Professional Tax and income tax (TDS) are deducted as applicable under law. PF and ESI follow the statutory wage ceilings in force.', 80);
+    drawSalaryTable(doc, emp, salaryOpts);
   }
+  return collect(doc);
+}
+
+// Earnings → gross; employer PF/ESI → CTC; employee PF/ESI → take-home.
+function drawSalaryTable(doc, emp, salaryOpts) {
+  const s = SalaryCalc.describe(emp.salary || {}, salaryOpts);
+  const line = (label, m, bold, indent) => {
+    const y = doc.y;
+    doc.font(bold ? 'Helvetica-Bold' : 'Helvetica').text(label, indent ? 92 : 80, y, { width: 170 });
+    doc.text(inr(m), 260, y, { width: 100, align: 'right' }); doc.text(inr(m * 12), 380, y, { width: 100, align: 'right' });
+    doc.moveDown(0.35);
+  };
+  const head = (label) => { doc.moveDown(0.3).font('Helvetica-Bold').fillColor('#555').fontSize(9).text(label, 80); doc.fillColor('#111').fontSize(10).moveDown(0.2); };
+  doc.fontSize(10).font('Helvetica-Bold');
+  let y = doc.y;
+  doc.text('Component', 80, y); doc.text('Monthly (Rs)', 260, y, { width: 100, align: 'right' }); doc.text('Annual (Rs)', 380, y, { width: 100, align: 'right' });
+  doc.moveDown(0.5);
+  head('Earnings');
+  FIXED_COMPONENTS.forEach((c) => { const v = Number((emp.salary || {})[c.key] || 0); if (v) line(c.label, v, false, true); });
+  line('Gross Salary', s.gross, true);
+  head('Employer contributions (part of CTC)');
+  line('PF — employer share (12%)', s.employer.pf, false, true);
+  if (s.employer.esi) line('ESI — employer share', s.employer.esi, false, true);
+  if (s.employer.gratuity) line('Gratuity', s.employer.gratuity, false, true);
+  line('Cost to Company (CTC)', s.gross + s.employer.total, true);
+  head('Deductions from salary');
+  line('PF — employee share (12%)', s.employee.pf, false, true);
+  if (s.employee.esi) line('ESI — employee share (0.75%)', s.employee.esi, false, true);
+  line('Take-home before Professional Tax / TDS', s.netMonthly, true);
+  doc.moveDown(1).font('Helvetica').fontSize(8.5).fillColor('#555').text('Professional Tax and income tax (TDS) are deducted as applicable under law. PF and ESI follow the statutory wage ceilings in force.', 80);
+}
+
+async function salaryStructurePdf(company, emp, salaryOpts = {}, effectiveFrom) {
+  const doc = new PDFDocument({ size: 'A4', margin: 56 });
+  companyHeader(doc, company, 'Salary Structure');
+  doc.font('Helvetica').fontSize(10).fillColor('#111');
+  doc.text(`Employee: ${emp.name} (${emp.code})${emp.designation ? `    Designation: ${emp.designation}` : ''}`);
+  doc.text(`Date of joining: ${fmtDate(emp.doj)}${effectiveFrom ? `    Effective from: ${fmtDate(effectiveFrom)}` : ''}`);
+  doc.moveDown();
+  drawSalaryTable(doc, emp, salaryOpts);
   return collect(doc);
 }
 
@@ -462,4 +479,4 @@ async function receiptsPdf(company, items, { from, to } = {}) {
   return collect(doc);
 }
 
-module.exports = { receiptsPdf, payslipsPdf, letterPdf, fnfPdf, DEFAULT_TEMPLATES, amountInWords, monthLabel };
+module.exports = { salaryStructurePdf, receiptsPdf, payslipsPdf, letterPdf, fnfPdf, DEFAULT_TEMPLATES, amountInWords, monthLabel };

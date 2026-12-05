@@ -112,7 +112,7 @@ function modal({ title, body, actions = [], left = [], narrow, readOnly }) {
   if (readOnly) {
     body.querySelectorAll('input, select, textarea, button').forEach((el) => { el.disabled = true; });
     body.prepend(h('div', { class: 'readonly-note' }, 'View only — your login cannot change this.'));
-    actions = actions.filter((a) => a.keepReadOnly); left = [];
+    actions = actions.filter((a) => a.keepReadOnly); left = left.filter((a) => a.keepReadOnly);
   }
   const root = document.getElementById('modal-root');
   // Never lose typed work by accident: clicking outside does nothing, and once
@@ -387,8 +387,17 @@ function employeeModal(emp) {
     { key: 'email', label: 'Email', type: 'email' },
     { key: 'aadhaar', label: 'Aadhaar' },
     { key: 'pan', label: 'PAN' },
-    { key: 'address', label: 'Address', type: 'textarea', wide: true, rows: 2 }
-  ], emp);
+    { key: 'address', label: 'Current address', type: 'textarea', wide: true, rows: 2 },
+    { key: 'permanentAddress', label: 'Permanent address', type: 'textarea', wide: true, rows: 2 },
+    { key: 'permanentSameAsCurrent', label: 'Permanent address is the same as current', type: 'checkbox' }
+  ], { ...emp, permanentSameAsCurrent: !!emp.address && emp.address === emp.permanentAddress });
+  {
+    const same = personal.inputs.find((x) => x.s.key === 'permanentSameAsCurrent').input;
+    const cur = personal.inputs.find((x) => x.s.key === 'address').input;
+    const perm = personal.inputs.find((x) => x.s.key === 'permanentAddress').input;
+    const sync = () => { if (same.checked) perm.value = cur.value; perm.disabled = same.checked; };
+    same.addEventListener('change', sync); cur.addEventListener('input', sync); sync();
+  }
   const job = form([
     { key: 'designation', label: 'Designation' },
     { key: 'department', label: 'Department' },
@@ -440,7 +449,9 @@ function employeeModal(emp) {
     salaryNode = h('div', {},
       g ? salaryBreakup({ salary: emp.salary || {} }, { calc: empCalc(emp, { ctcIncludesGratuity: !!c.ctcIncludesGratuity }) }) : h('p', { class: 'help' }, 'No salary set yet.'),
       h('button', { class: 'btn-sm', type: 'button', style: 'margin-top:8px', onclick: () => salaryModal(emp, () => { document.querySelectorAll('.modal-backdrop').forEach((m) => m.remove()); render(); }) },
-        canSalary() ? (g ? 'Revise salary / history…' : 'Set salary…') : 'Salary history…'));
+        canSalary() ? (g ? 'Revise salary / history…' : 'Set salary…') : 'Salary history…'),
+      g ? [' ', h('a', { class: 'btn btn-sm', target: '_blank', href: curl(`/employees/${emp.id}/salary-structure.pdf`) }, 'Salary structure PDF'),
+        canEdit() ? [' ', h('button', { class: 'btn-sm', type: 'button', onclick: () => docsModal(emp, 'custom', ['salary_structure']).catch(fail) }, '✉ Email salary structure')] : null] : null);
   }
   const leaveOpening = form((c.leaveTypes || []).filter((t) => t.paid).map((t) => ({ key: `leaveOpening.${t.code}`, label: `${t.name} opening balance`, type: 'number' })), emp);
 
@@ -489,6 +500,7 @@ function employeeModal(emp) {
     readOnly: !canEdit(),
     left: isNew ? [] : [
       { label: 'Delete', cls: 'btn-danger', onClick: () => confirmBox(`Delete ${emp.name}? Prefer setting an exit date for anyone who has been paid.`, async () => { await capi('DELETE', `/employees/${emp.id}`); toast('Employee deleted.'); render(); }), close: true },
+      { label: 'Documents on file…', keepReadOnly: true, onClick: () => { filesModal(emp).catch(fail); return false; }, close: false },
       ...(canEdit() ? [{ label: 'Send documents…', onClick: () => { docsModal(emp).catch(fail); return false; }, close: false }] : [])],
     actions: [{ label: isNew ? 'Add employee' : 'Save', cls: 'btn-primary', onClick: async () => {
       const v = read();
@@ -657,6 +669,7 @@ async function runPage(runId) {
         .map(([k, v]) => h('div', { class: 'tile' }, h('div', { class: 'k' }, k), h('div', { class: 'v' }, inr(v))))),
     h('div', { class: 'card' }, h('div', { class: 'toolbar', style: 'margin-bottom:12px' },
       h('a', { class: 'btn btn-sm', target: '_blank', href: curl(`/runs/${run.id}/payslips.pdf`) }, '📄 All payslips (PDF)'),
+      canEdit() ? h('button', { class: 'btn-sm', onclick: () => payslipEmailModal(run).catch(fail) }, '✉ Email payslips to employees') : null,
       dl('register.csv', 'Salary register'), dl('bank.csv', 'Bank transfer sheet'), dl('ecr.txt', 'PF ECR file'), dl('esic.csv', 'ESIC upload'), dl('pt.csv', 'PT report'), dl('tds.csv', 'TDS report')),
     grid,
     h('p', { class: 'help' }, 'Click an employee for the full breakdown and their payslip. LOP and Loan EMI fill automatically from approved unpaid leave and active loans; TDS shows the new/old-regime estimate as a placeholder — type a figure to override.')));
@@ -1095,19 +1108,21 @@ async function salaryModal(emp, onChange) {
 }
 
 // ------------------------------------------------------------------ joining / exit documents
-async function docsModal(emp, packKey) {
+async function docsModal(emp, packKey, preselect) {
   const d = await capi('GET', `/employees/${emp.id}/documents`);
   let pack = packKey || (emp.exitDate ? 'exit' : 'joining');
   const box = h('div');
   const draw = () => {
     const p = d.packs[pack];
     const docBoxes = p.docs.map((doc) => {
-      const cb = h('input', { type: 'checkbox', checked: true, value: doc.key, onchange: () => { fnfBox.hidden = !docBoxes.some((x) => x.cb.checked && x.cb.value === 'fnf'); } });
-      const href = doc.key === 'fnf' ? curl(`/fnf/${emp.id}.pdf`) : curl(`/letters/${doc.key}/${emp.id}.pdf`);
+      const checked = pack !== 'custom' || (preselect || []).includes(doc.key);
+      const cb = h('input', { type: 'checkbox', checked, value: doc.key, onchange: () => { fnfBox.hidden = !docBoxes.some((x) => x.cb.checked && x.cb.value === 'fnf'); } });
+      const href = doc.key === 'fnf' ? curl(`/fnf/${emp.id}.pdf`) : doc.key === 'salary_structure' ? curl(`/employees/${emp.id}/salary-structure.pdf`)
+        : doc.upload ? curl(`/employees/${emp.id}/files/${doc.docId}`) : curl(`/letters/${doc.key}/${emp.id}.pdf`);
       return { cb, node: h('label', { style: 'display:flex;gap:8px;align-items:center;color:var(--text);margin-bottom:6px' }, cb, doc.title, h('a', { href, target: '_blank', class: 'help' }, 'preview')) };
     });
     const f = form([
-      { key: 'to', label: 'Employee email', type: 'email' },
+      { key: 'to', label: pack === 'custom' ? 'To (employee or anyone else)' : 'Employee email', type: 'email' },
       { key: 'cc', label: 'CC (comma separated)', help: 'Default CC comes from Company Settings → Documents & email.' },
       { key: 'whatsapp', label: 'WhatsApp number', help: '10-digit mobile' },
       { key: 'subject', label: 'Email subject', wide: true },
@@ -1119,7 +1134,7 @@ async function docsModal(emp, packKey) {
       { key: 'otherPayable', label: 'Other payable (₹)', type: 'number', help: 'Salary for the last month, bonus, etc.' },
       { key: 'otherRecoverable', label: 'Other recoverable (₹)', type: 'number' }
     ], { lastWorkingDay: emp.exitDate });
-    const fnfBox = h('fieldset', { hidden: !p.docs.some((x) => x.key === 'fnf') }, h('legend', {}, 'Full & final figures'), fnf.node);
+    const fnfBox = h('fieldset', { hidden: !docBoxes.some((x) => x.cb.checked && x.cb.value === 'fnf') }, h('legend', {}, 'Full & final figures'), fnf.node);
     box.replaceChildren(...[
       pack === 'exit' && !emp.exitDate ? h('div', { class: 'notice' }, 'Set the exit / last working date on the employee first.') : null,
       h('fieldset', {}, h('legend', {}, 'Documents'), docBoxes.map((x) => x.node)),
@@ -1152,6 +1167,148 @@ async function docsModal(emp, packKey) {
       });
     } }]
   });
+}
+
+// ------------------------------------------------------------------ documents on file (Aadhaar, PAN, photo…)
+const STAGE_LABEL = { joining: 'Joining', exit: 'Exit', other: 'Other' };
+const kb = (n) => (n > 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+
+// Phone photos can be large: shrink images over 1.5 MB, keep PDFs as they are.
+async function fileToDataUrl(file) {
+  const asDataUrl = (blob) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(new Error('Could not read the file.')); r.readAsDataURL(blob); });
+  if (!/^image\/(jpeg|png|webp)$/.test(file.type) || file.size < 1.5 * 1048576) return asDataUrl(file);
+  const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('That image could not be opened.')); i.src = URL.createObjectURL(file); });
+  const scale = Math.min(1, 2400 / Math.max(img.naturalWidth, img.naturalHeight));
+  const c = document.createElement('canvas');
+  c.width = Math.round(img.naturalWidth * scale); c.height = Math.round(img.naturalHeight * scale);
+  const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height); ctx.drawImage(img, 0, 0, c.width, c.height);
+  return c.toDataURL('image/jpeg', 0.88);
+}
+
+async function filesModal(emp) {
+  const types = state.meta.fileTypes;
+  const listWrap = h('div');
+  const fileUrl = (d, dl) => curl(`/employees/${emp.id}/files/${d.id}${dl ? '?download=1' : ''}`);
+  const draw = async () => {
+    const list = await capi('GET', `/employees/${emp.id}/files`);
+    const groups = ['joining', 'exit', 'other'].map((st) => [st, list.filter((d) => d.stage === st)]).filter(([, l]) => l.length);
+    listWrap.replaceChildren(...(groups.length ? groups.map(([st, l]) => h('div', { style: 'margin-bottom:14px' },
+      h('h3', {}, `${STAGE_LABEL[st]} documents (${l.length})`),
+      h('div', { class: 'table-wrap' }, h('table', {}, h('tbody', {}, l.map((d) => h('tr', {},
+        h('td', { style: 'width:56px' }, /^image\//.test(d.mime) ? h('img', { src: fileUrl(d), loading: 'lazy', style: 'width:44px;height:44px;object-fit:cover;border-radius:6px;border:1px solid var(--border)' }) : h('span', { class: 'pill' }, 'PDF')),
+        h('td', {}, h('strong', {}, d.label), d.note && d.note !== d.label ? h('div', { class: 'help' }, d.note) : null),
+        h('td', { class: 'help' }, `${kb(d.size)} · ${dmy(d.at.slice(0, 10))} · ${d.by}`),
+        h('td', { style: 'white-space:nowrap;text-align:right' },
+          h('a', { class: 'btn btn-sm', href: fileUrl(d), target: '_blank' }, 'View'), ' ',
+          h('a', { class: 'btn btn-sm', href: fileUrl(d, true) }, 'Download'), ' ',
+          canEdit() ? h('button', { class: 'btn-sm btn-danger', onclick: () => confirmBox(`Delete ${d.label}?`, async () => { await capi('DELETE', `/employees/${emp.id}/files/${d.id}`); toast('Deleted.'); draw(); }) }, 'Delete') : null)))))),
+      h('a', { class: 'btn btn-sm', style: 'margin-top:6px', href: curl(`/employees/${emp.id}/files.zip?stage=${st}`) }, `⬇ All ${STAGE_LABEL[st].toLowerCase()} documents (ZIP)`)))
+      : [h('div', { class: 'empty' }, 'No documents on file yet.')]));
+  };
+
+  let upload = null;
+  if (canEdit()) {
+    const typeSel = h('select', {}, types.map((t) => h('option', { value: t.key }, `${t.label} — ${STAGE_LABEL[t.stage]}`)));
+    const stageSel = h('select', {}, Object.entries(STAGE_LABEL).map(([k, v]) => h('option', { value: k }, v)));
+    stageSel.value = types[0].stage;
+    typeSel.onchange = () => { stageSel.value = (types.find((t) => t.key === typeSel.value) || {}).stage || 'other'; };
+    const note = h('input', { placeholder: 'Optional — e.g. "B.Com marksheet"' });
+    const fileIn = h('input', { type: 'file', accept: 'image/*,application/pdf', multiple: true });
+    const status = h('span', { class: 'help' });
+    const btn = h('button', { class: 'btn-primary', onclick: async () => {
+      const files = [...fileIn.files];
+      if (!files.length) return toast('Choose a file first.', true);
+      btn.disabled = true;
+      try {
+        for (const [i, f] of files.entries()) {
+          status.textContent = `Uploading ${i + 1} of ${files.length}…`;
+          await capi('POST', `/employees/${emp.id}/files`, { type: typeSel.value, stage: stageSel.value, note: note.value, fileName: f.name, data: await fileToDataUrl(f) });
+        }
+        toast(files.length > 1 ? `${files.length} files uploaded.` : 'Uploaded.');
+        fileIn.value = ''; note.value = ''; status.textContent = '';
+        await draw();
+      } catch (e) { fail(e); status.textContent = ''; } finally { btn.disabled = false; }
+    } }, 'Upload');
+    upload = h('fieldset', {}, h('legend', {}, 'Add a document'),
+      h('div', { class: 'form-grid' },
+        h('div', { class: 'field' }, h('label', {}, 'Document'), typeSel),
+        h('div', { class: 'field' }, h('label', {}, 'Kept under'), stageSel),
+        h('div', { class: 'field wide' }, h('label', {}, 'Note'), note),
+        h('div', { class: 'field wide' }, h('label', {}, 'File (PDF or photo, up to 10 MB; on a phone you can take a photo)'), fileIn)),
+      h('div', { class: 'toolbar', style: 'margin-top:8px' }, btn, status));
+  }
+  await draw();
+  modal({
+    title: `Documents on file — ${emp.name} (${emp.code})`,
+    body: h('div', {}, upload, h('div', { class: 'toolbar', style: 'margin:10px 0' },
+      h('a', { class: 'btn btn-sm', href: curl(`/employees/${emp.id}/files.zip`) }, '⬇ Download everything (ZIP)'),
+      canEdit() ? h('button', { class: 'btn-sm', onclick: () => docsModal(emp, 'custom').catch(fail) }, '✉ Email documents…') : null), listWrap)
+  });
+}
+
+// ------------------------------------------------------------------ email payslips to all employees
+async function payslipEmailModal(run) {
+  let opts = { password: null, resend: false };
+  const body = h('div');
+  let selected = null;
+  let poll = null;
+  const load = async () => {
+    const q = new URLSearchParams({ ...(opts.password ? { password: opts.password } : {}), ...(opts.resend ? { resend: '1' } : {}) });
+    const d = await capi('GET', `/runs/${run.id}/payslip-email?${q}`);
+    opts.password = d.password;
+    selected = new Set(d.rows.filter((r) => r.ready).map((r) => r.employeeId));
+    const pwSel = h('select', { onchange: (e) => { opts.password = e.target.value; load().catch(fail); } }, d.passwords.map((p) => h('option', { value: p.key }, p.label)));
+    pwSel.value = d.password;
+    const resend = h('input', { type: 'checkbox', checked: opts.resend, onchange: (e) => { opts.resend = e.target.checked; load().catch(fail); } });
+    const subject = h('input', { value: `Payslip for ${monthLabel(run.month)} — ${company().name}`, style: 'width:100%' });
+    const message = h('textarea', { rows: 4, style: 'width:100%' }, `Dear {name},\n\nPlease find attached your payslip for ${monthLabel(run.month)}.`);
+    const count = h('strong');
+    const updateCount = () => { count.textContent = `${selected.size} employee${selected.size === 1 ? '' : 's'} will get their payslip`; };
+    const progress = h('div');
+    const job = d.job;
+    const showJob = (j) => progress.replaceChildren(j ? h('div', { class: j.running ? 'info' : j.failed ? 'notice' : 'info' },
+      j.running ? `Sending… ${j.done} of ${j.total} done (${j.sent} sent${j.failed ? `, ${j.failed} failed` : ''})` : `Finished: ${j.sent} sent${j.failed ? `, ${j.failed} failed — see the list` : ''}.`) : '');
+    showJob(job);
+    const sendBtn = h('button', { class: 'btn-primary', disabled: !d.finalized || !d.emailConfigured || !d.ready || (job && job.running), onclick: async () => {
+      if (!selected.size) return toast('Tick at least one employee.', true);
+      confirmBox(`Email payslips for ${monthLabel(run.month)} to ${selected.size} employee(s)? Each person gets only their own payslip.`, async () => {
+        sendBtn.disabled = true;
+        const j = await capi('POST', `/runs/${run.id}/payslip-email`, { password: opts.password, resend: opts.resend, subject: subject.value, message: message.value, employeeIds: [...selected] });
+        showJob(j);
+        clearInterval(poll);
+        poll = setInterval(async () => {
+          if (!document.body.contains(body)) return clearInterval(poll);
+          const s = await capi('GET', `/runs/${run.id}/payslip-email?password=${opts.password}`);
+          showJob(s.job);
+          if (s.job && !s.job.running) { clearInterval(poll); load().catch(fail); }
+        }, 1500);
+      }, 'Send now');
+    } }, '✉ Send payslips');
+    body.replaceChildren(...[
+      !d.finalized ? h('div', { class: 'notice' }, 'Finalize this payroll first — payslips are only emailed from a finalized payroll, so nobody gets draft figures.') : null,
+      !d.emailConfigured ? h('div', { class: 'notice' }, 'Email sending is not set up on the server yet (Brevo key — see the README). Until then you can download the payslips PDF and send it yourself.') : null,
+      h('div', { class: 'form-grid' },
+        h('div', { class: 'field' }, h('label', {}, 'Protect each PDF with a password'), pwSel),
+        h('div', { class: 'field check' }, resend, h('label', {}, 'Also re-send to people already emailed'))),
+      h('div', { class: 'field wide' }, h('label', {}, 'Subject'), subject),
+      h('div', { class: 'field wide' }, h('label', {}, 'Message ({name} becomes the employee\'s name)'), message),
+      h('h3', {}, 'Check before sending'),
+      h('p', {}, h('span', { class: 'pill approved' }, `${d.ready} ready`), ' ', d.skipped ? h('span', { class: 'pill pending' }, `${d.skipped} will be skipped`) : null, ' ', count),
+      h('div', { class: 'table-wrap', style: 'max-height:380px;overflow:auto' }, h('table', {},
+        h('thead', {}, h('tr', {}, ['', 'Code', 'Name', 'Email', 'Net pay', 'Check', 'Last sent'].map((x) => h('th', {}, x)))),
+        h('tbody', {}, d.rows.map((r) => h('tr', {},
+          h('td', {}, r.ready ? h('input', { type: 'checkbox', checked: true, onchange: (e) => { if (e.target.checked) selected.add(r.employeeId); else selected.delete(r.employeeId); updateCount(); } }) : ''),
+          h('td', {}, r.code), h('td', {}, r.name), h('td', {}, r.email || '—'), h('td', { class: 'num' }, num(r.net)),
+          h('td', {}, r.ready ? h('span', { style: 'color:var(--ok, #15803d)' }, '✓ Ready') : h('span', { style: 'color:var(--danger)' }, r.reasons.join('; ')),
+            r.notes.length ? h('div', { class: 'help' }, r.notes.join(' ')) : null),
+          h('td', { class: 'help' }, r.last ? `${r.last.ok ? '✓' : '✗'} ${dmy(r.last.at.slice(0, 10))}` : '—'))))) ),
+      progress,
+      h('div', { class: 'toolbar', style: 'margin-top:12px' }, sendBtn)
+    ].filter(Boolean));
+    updateCount();
+  };
+  await load();
+  modal({ title: `Email payslips — ${monthLabel(run.month)}`, body });
 }
 
 // ------------------------------------------------------------------ reimbursements

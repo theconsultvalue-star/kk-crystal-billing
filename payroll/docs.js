@@ -14,9 +14,32 @@
 
 const PACKS = {
   joining: { title: 'Joining documents', docs: ['offer', 'appointment', 'nda'] },
-  exit: { title: 'Exit documents', docs: ['relieving', 'experience', 'exit_undertaking', 'fnf'] }
+  exit: { title: 'Exit documents', docs: ['relieving', 'experience', 'exit_undertaking', 'fnf'] },
+  // Any mix: letters, salary structure, F&F and the employee's uploaded documents.
+  custom: { title: 'Choose documents', docs: [] }
 };
-const DOC_TITLES = { fnf: 'Full & Final Settlement Statement' };
+const DOC_TITLES = { fnf: 'Full & Final Settlement Statement', salary_structure: 'Salary Structure' };
+
+// Kinds of documents kept on file for an employee, and when they're usually collected.
+const FILE_TYPES = [
+  { key: 'photo', label: 'Photograph', stage: 'joining' },
+  { key: 'aadhaar', label: 'Aadhaar card', stage: 'joining' },
+  { key: 'pan', label: 'PAN card', stage: 'joining' },
+  { key: 'address_proof', label: 'Address proof', stage: 'joining' },
+  { key: 'bank_proof', label: 'Bank proof (cancelled cheque / passbook)', stage: 'joining' },
+  { key: 'education', label: 'Education certificate', stage: 'joining' },
+  { key: 'prev_employment', label: 'Previous employer relieving / experience letter', stage: 'joining' },
+  { key: 'resume', label: 'Resume', stage: 'joining' },
+  { key: 'signed_offer', label: 'Signed offer letter', stage: 'joining' },
+  { key: 'signed_appointment', label: 'Signed appointment letter', stage: 'joining' },
+  { key: 'signed_nda', label: 'Signed NDA', stage: 'joining' },
+  { key: 'pf_forms', label: 'PF / ESI forms (Form 2, 11 etc.)', stage: 'joining' },
+  { key: 'resignation', label: 'Resignation letter', stage: 'exit' },
+  { key: 'signed_exit_undertaking', label: 'Signed exit undertaking', stage: 'exit' },
+  { key: 'clearance', label: 'No-dues / clearance form', stage: 'exit' },
+  { key: 'signed_fnf', label: 'Signed F&F statement', stage: 'exit' },
+  { key: 'other', label: 'Other', stage: 'other' }
+];
 
 const emailConfigured = () => !!(process.env.BREVO_API_KEY && process.env.MAIL_FROM);
 
@@ -55,7 +78,7 @@ async function sendEmail({ to, toName, cc, replyTo, subject, text, attachments }
   const ccList = splitEmails(cc).filter((e) => e.toLowerCase() !== to.toLowerCase());
   if (ccList.length) body.cc = ccList.map((email) => ({ email }));
   if (replyTo) body.replyTo = { email: replyTo };
-  const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+  const res = await fetch(process.env.BREVO_API_URL || 'https://api.brevo.com/v3/smtp/email', {
     method: 'POST',
     headers: { 'api-key': process.env.BREVO_API_KEY, 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify(body)
@@ -68,4 +91,4 @@ async function sendEmail({ to, toName, cc, replyTo, subject, text, attachments }
   return { sent: true };
 }
 
-module.exports = { PACKS, DOC_TITLES, emailConfigured, waNumber, waUrl, mailtoUrl, sendEmail, escapeHtml };
+module.exports = { FILE_TYPES, PACKS, DOC_TITLES, emailConfigured, waNumber, waUrl, mailtoUrl, sendEmail, escapeHtml };

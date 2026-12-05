@@ -94,7 +94,15 @@ Without `DATABASE_URL`, data is stored as JSON files in `payroll/data/`. The fir
 ## Features
 
 - **Companies:** unlimited. Each company has its own PF and ESI codes, PAN/TAN, PT state, LWF rates, leave policy, weekly offs, letter templates and signatory.
-- **Employees:** personal, job, bank and statutory details. Bulk import from CSV.
+- **Employees:** personal details (current and permanent address), job, bank and statutory details. Bulk import from CSV.
+- **Documents on file:** for each employee, upload Aadhaar, PAN, photo, certificates, signed letters, the resignation, the clearance form and so on, as a PDF or a phone photo (up to 10 MB). They are grouped under Joining, Exit and Other, and can be viewed or downloaded one by one, or all together as a ZIP. Files are stored in the database and are **not** part of the JSON backup.
+- **Email any documents:** under *Send documents → Choose documents*, pick any mix of the salary structure, letters, F&F and documents on file, and send them to the employee or anyone else, with CC.
+- **Email payslips to everyone (one click):**
+  - On a **finalized** payroll, *Email payslips to employees* first checks every employee: email present and valid, no email shared by two people, net pay above zero, and not already sent.
+  - Anyone who fails a check is listed with the reason and skipped.
+  - Each person gets only their own payslip, optionally password-protected (PAN or date of birth).
+  - Progress and results are saved on the payroll.
+  - This needs email set up (Brevo, below). The free plan allows 300 emails a day.
 - **Salary setup:**
   - Each company has **salary formulas**, e.g. Basic = `GROSS * 50%`, HRA = `BASIC * 40%`, LTA = `BASIC * 15.625%`, Special = `BALANCE`.
   - The structure shows employer PF/ESI as part of CTC, and employee PF/ESI as deductions, down to take-home pay. Offer and appointment letters use the same layout.

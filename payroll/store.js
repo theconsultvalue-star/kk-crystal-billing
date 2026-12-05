@@ -11,7 +11,7 @@ const DATA_DIR = process.env.PAYROLL_DATA_DIR || path.join(__dirname, 'data');
 if (!USE_DB) fs.mkdirSync(DATA_DIR, { recursive: true });
 
 // Business data (included in backups). `users` and `audit` are handled apart.
-const COLLECTIONS = ['companies', 'employees', 'runs', 'leaves', 'holidays', 'tickets', 'announcements', 'loans', 'claims', 'expenseMemory', 'settings', 'docShares'];
+const COLLECTIONS = ['companies', 'employees', 'runs', 'leaves', 'holidays', 'tickets', 'announcements', 'loans', 'claims', 'expenseMemory', 'settings', 'docShares', 'empDocs'];
 const SYSTEM_COLLECTIONS = ['users', 'audit', 'secrets'];
 
 const fileFor = (name) => path.join(DATA_DIR, `${name}.json`);
