@@ -307,4 +307,43 @@ async function fnfPdf(company, emp, f, lastWorkingDay) {
   return collect(doc);
 }
 
-module.exports = { payslipsPdf, letterPdf, fnfPdf, DEFAULT_TEMPLATES, amountInWords, monthLabel };
+// Supporting documents for the accountant: a summary page, then one page per
+// claim with its details and the receipt image.
+async function receiptsPdf(company, items, { from, to } = {}) {
+  const doc = new PDFDocument({ size: 'A4', margin: 40 });
+  const period = `${from ? fmtDate(from) : 'start'} to ${to ? fmtDate(to) : 'date'}`;
+  companyHeader(doc, company, `Reimbursement claims — ${period}`);
+  const total = items.reduce((s, i) => s + Number(i.claim.amount), 0);
+  doc.font('Helvetica').fontSize(9).fillColor('#111');
+  const cols = [40, 95, 150, 270, 390, 470];
+  let y = doc.y;
+  const head = ['Claim', 'Date', 'Employee', 'Vendor', 'Nature', 'Amount (Rs)'];
+  doc.font('Helvetica-Bold');
+  head.forEach((t, i) => doc.text(t, cols[i], y, { width: i === 5 ? 85 : cols[i + 1] - cols[i] - 4, align: i === 5 ? 'right' : 'left' }));
+  y += 14; doc.font('Helvetica');
+  for (const { claim: c } of items) {
+    if (y > doc.page.height - 60) { doc.addPage(); y = 40; }
+    const cells = [c.claimNo, fmtDate(c.expenseDate), c.employeeName, c.merchant || '-', c.categoryLabel, inr(c.amount)];
+    cells.forEach((t, i) => doc.text(String(t || ''), cols[i], y, { width: i === 5 ? 85 : cols[i + 1] - cols[i] - 4, align: i === 5 ? 'right' : 'left', height: 12, ellipsis: true }));
+    y += 14;
+  }
+  doc.font('Helvetica-Bold').text('Total', cols[4], y + 4); doc.text(inr(total), cols[5], y + 4, { width: 85, align: 'right' });
+  if (!items.length) doc.font('Helvetica').text('No claims in this period.', 40, y + 20);
+
+  for (const { claim: c, file } of items) {
+    doc.addPage();
+    doc.font('Helvetica-Bold').fontSize(12).fillColor('#111').text(`${c.claimNo} — ${c.employeeName} (${c.employeeCode || ''})`, 40, 40);
+    doc.font('Helvetica').fontSize(9).fillColor('#333');
+    doc.text(`Date: ${fmtDate(c.expenseDate)}    Vendor: ${c.merchant || '-'}${c.gstin ? `    GSTIN: ${c.gstin}` : ''}`);
+    doc.text(`Nature: ${c.categoryLabel}  (Ledger: ${c.ledger})    Amount: Rs ${inr(c.amount)}`);
+    if (c.purpose) doc.text(`Purpose: ${c.purpose}`);
+    doc.text(`Status: ${c.status}${c.approvedBy ? `, approved by ${c.approvedBy}` : ''}${c.paidMonth ? `, paid ${c.paidVia === 'payroll' ? `with ${c.paidMonth} salary` : `on ${fmtDate(c.paidOn)}`}` : ''}${c.upiRef ? `    Ref: ${c.upiRef}` : ''}`);
+    const top = doc.y + 10;
+    if (file && /jpeg|png/.test(file.mime)) {
+      try { doc.image(file.data, 40, top, { fit: [doc.page.width - 80, doc.page.height - top - 40], align: 'center' }); } catch (e) { doc.text('(Receipt image could not be read.)', 40, top); }
+    } else doc.text('(No receipt image in a supported format.)', 40, top);
+  }
+  return collect(doc);
+}
+
+module.exports = { receiptsPdf, payslipsPdf, letterPdf, fnfPdf, DEFAULT_TEMPLATES, amountInWords, monthLabel };

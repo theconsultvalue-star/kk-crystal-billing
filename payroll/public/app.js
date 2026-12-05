@@ -168,7 +168,8 @@ async function loadEmployees() {
 }
 
 async function render() {
-  const [page, arg] = (location.hash.replace(/^#\/?/, '') || 'dashboard').split('/');
+  let [page, arg] = (location.hash.replace(/^#\/?/, '') || (isEmployee() ? 'my' : 'dashboard')).split('/');
+  if (isEmployee() && page !== 'my') { location.hash = '#/my'; return; }
   document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.page === page));
   const navLink = document.querySelector(`#nav a[data-page="${page}"]`);
   if (navLink && navLink.hidden) { location.hash = '#/dashboard'; return; }
@@ -179,7 +180,7 @@ async function render() {
   if (!state.companyId) { $main.replaceChildren(isMaster() ? welcome() : h('div', { class: 'welcome' }, h('h1', {}, 'No company yet'), h('p', { class: 'muted' }, 'Your login has not been given access to any company. Ask the master admin to assign one.'))); return; }
   $main.replaceChildren(h('div', { class: 'empty' }, 'Loading…'));
   try {
-    await loadEmployees();
+    if (!isEmployee()) await loadEmployees();
     const node = await (PAGES[page] || PAGES.dashboard)(arg);
     $main.replaceChildren(node);
   } catch (err) {
@@ -394,6 +395,10 @@ function employeeModal(emp) {
     { key: 'taxRegime', label: 'Income-tax regime', type: 'select', options: [{ value: 'new', label: 'New regime (115BAC)' }, { value: 'old', label: 'Old regime' }] },
     { key: 'taxDeductions', label: 'Old-regime deductions / yr (₹)', type: 'number', help: '80C, 80D, HRA exemption etc. — used for the TDS estimate' }
   ], emp);
+  const reimb = form([
+    { key: 'reimbursementAllowed', label: 'Can claim reimbursements', type: 'checkbox', help: 'Lets this employee (or HR on their behalf) submit expense claims.' },
+    { key: 'reimbursementLimit', label: 'Monthly claim limit (₹)', type: 'number', help: 'Optional. Claims above it are flagged, not blocked. 0 = no limit.' }
+  ], emp);
   const bank = form([
     { key: 'bankName', label: 'Bank name' },
     { key: 'bankAccount', label: 'Account number' },
@@ -436,11 +441,12 @@ function employeeModal(emp) {
     h('fieldset', {}, h('legend', {}, 'Employment'), job.node),
     h('fieldset', {}, h('legend', {}, 'Salary structure'), salary.node, h('p', {}, 'Monthly gross: ', totalEl)),
     h('fieldset', {}, h('legend', {}, 'Statutory (PF / ESI / PT / Tax)'), statutory.node),
+    h('fieldset', {}, h('legend', {}, 'Reimbursements'), reimb.node),
     h('fieldset', {}, h('legend', {}, 'Nominees (PF / ESI / gratuity)'), nomWrap),
     h('fieldset', {}, h('legend', {}, 'Bank'), bank.node),
     h('fieldset', {}, h('legend', {}, 'Leave opening balances (carried forward)'), leaveOpening.node));
 
-  const read = () => ({ ...personal.read(), ...job.read(), ...statutory.read(), ...bank.read(), ...salary.read(), ...leaveOpening.read(), nominees });
+  const read = () => ({ ...personal.read(), ...job.read(), ...statutory.read(), ...bank.read(), ...reimb.read(), ...salary.read(), ...leaveOpening.read(), nominees });
   modal({
     title: isNew ? 'Add employee' : `${emp.name} (${emp.code})`,
     body,
@@ -557,13 +563,13 @@ async function runPage(runId) {
   } }, 'Save & recalculate');
 
   const cell = (row, key) => {
-    const auto = (key === 'lopDays' && !row.input.lopManual) || (key === 'loanRecovery' && !row.input.loanManual);
+    const auto = (key === 'lopDays' && !row.input.lopManual) || (key === 'loanRecovery' && !row.input.loanManual) || (key === 'reimbursement' && !row.input.reimbManual);
     const val = row.input[key];
     return h('input', {
       type: 'number', min: 0, step: key === 'lopDays' ? 0.5 : 1, disabled: locked,
       value: key === 'tdsOverride' ? (val === undefined || val === '' ? '' : val) : (val || ''),
       placeholder: key === 'tdsOverride' ? String(row.result.tdsEstimate) : '0',
-      title: auto ? 'Auto-filled (from approved unpaid leave / active loans). Editing overrides it.' : (key === 'tdsOverride' ? 'Blank = auto estimate' : ''),
+      title: auto ? 'Auto-filled (from approved unpaid leave / active loans / approved expense claims). Editing overrides it.' : (key === 'tdsOverride' ? 'Blank = auto estimate' : ''),
       oninput: (e) => { changes[row.employeeId] = { ...(changes[row.employeeId] || {}), [key]: e.target.value }; e.target.classList.add('changed'); saveBtn.disabled = false; }
     });
   };
@@ -578,7 +584,7 @@ async function runPage(runId) {
       h('td', { class: 'num' }, num(row.result.gross)), h('td', { class: 'num' }, num(row.result.deductions.pf + row.result.deductions.vpf)),
       h('td', { class: 'num' }, num(row.result.deductions.esi)), h('td', { class: 'num' }, num(row.result.deductions.pt)), h('td', { class: 'num' }, num(row.result.deductions.tds)),
       h('td', { class: 'num' }, num(row.result.totalDeductions)), h('td', { class: 'num' }, h('strong', {}, num(row.result.net))),
-      h('td', {}, !locked && (row.input.lopManual || row.input.loanManual) ? h('button', { class: 'btn-sm', title: 'Reset LOP / loan EMI to automatic', onclick: async () => { await capi('PUT', `/runs/${run.id}`, { inputs: { [row.employeeId]: { resetAuto: true } } }); render(); } }, '↺ auto') : '')))),
+      h('td', {}, !locked && (row.input.lopManual || row.input.loanManual || row.input.reimbManual) ? h('button', { class: 'btn-sm', title: 'Reset LOP / loan EMI / reimbursements to automatic', onclick: async () => { await capi('PUT', `/runs/${run.id}`, { inputs: { [row.employeeId]: { resetAuto: true } } }); render(); } }, '↺ auto') : '')))),
     h('tfoot', {}, h('tr', {}, h('td', {}, `Total (${T.employees})`), h('td', {}), INPUT_COLS.map(() => h('td', {})),
       [T.gross, T.pfEmployee + T.vpf, T.esiEmployee, T.pt, T.tds, T.deductions, T.net].map((v) => h('td', { class: 'num' }, num(v))), h('td', {})))));
 
@@ -885,8 +891,231 @@ PAGES.letters = async () => {
 };
 
 // ------------------------------------------------------------------ boot
+// ------------------------------------------------------------------ reimbursements
+const isEmployee = () => state.user && state.user.role === 'employee';
+const CLAIM_PILL = { submitted: ['pending', 'waiting for approval'], approved: ['open', 'approved — to be paid'], paid: ['approved', 'paid'], rejected: ['rejected', 'rejected'] };
+const claimPill = (c) => pill(CLAIM_PILL[c.status][0], CLAIM_PILL[c.status][1]);
+const SOURCE_NOTE = { learned: '✓ Recognised from earlier approved claims', rules: 'Guessed from the receipt — please check', none: 'Please fill in the details' };
+
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    if (document.querySelector(`script[src="${src}"]`)) return resolve();
+    const s = document.createElement('script'); s.src = src; s.onload = resolve; s.onerror = () => reject(new Error('Could not load the text reader.'));
+    document.head.appendChild(s);
+  });
+}
+
+// OCR runs in the browser (free, nothing leaves the app). One worker, reused.
+let ocrWorker = null;
+let ocrProgress = () => {};
+async function readText(blob, onProgress) {
+  ocrProgress = onProgress || (() => {});
+  if (!ocrWorker) {
+    await loadScript('/vendor/tesseract/tesseract.min.js');
+    ocrWorker = await window.Tesseract.createWorker('eng', 1, {
+      workerPath: '/vendor/tesseract/worker.min.js', corePath: '/vendor/tesseract-core', langPath: '/vendor/tessdata', gzip: true,
+      logger: (m) => { if (m.status === 'recognizing text') ocrProgress(m.progress); }
+    });
+  }
+  const { data } = await ocrWorker.recognize(blob);
+  return data.text || '';
+}
+
+// Shrink big photos to a sensible JPEG before upload; keep a hash of the original.
+async function prepareImage(file) {
+  if (!/^image\//.test(file.type)) throw new Error('Choose an image (a screenshot or photo of the bill).');
+  const buf = await file.arrayBuffer();
+  let hash = null;
+  try { hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', buf))].map((b) => b.toString(16).padStart(2, '0')).join(''); } catch (e) { /* non-HTTPS: server hashes instead */ }
+  const img = await new Promise((resolve, reject) => { const i = new Image(); i.onload = () => resolve(i); i.onerror = () => reject(new Error('That image could not be opened.')); i.src = URL.createObjectURL(file); });
+  const scale = Math.min(1, 1800 / Math.max(img.naturalWidth, img.naturalHeight));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(img.naturalWidth * scale); canvas.height = Math.round(img.naturalHeight * scale);
+  const ctx = canvas.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height); ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+  const blob = await (await fetch(dataUrl)).blob();
+  return { dataUrl, blob, hash, previewUrl: dataUrl };
+}
+
+/** Upload → read → suggest → confirm → submit. `self` = employee's own claim. */
+function claimUploader({ self, categories, employees, onDone }) {
+  let prepared = null, ocrText = '';
+  const status = h('div', { class: 'help', style: 'min-height:18px' });
+  const preview = h('div');
+  const notes = h('div');
+  const catOpts = categories.map((c) => ({ value: c.key, label: c.label }));
+  const fields = [
+    { key: 'amount', label: 'Amount (₹)', type: 'number', required: true },
+    { key: 'expenseDate', label: 'Date of expense', type: 'date', required: true },
+    { key: 'merchant', label: 'Paid to (vendor)' },
+    { key: 'category', label: 'Type of expense', type: 'select', options: catOpts, default: 'other' },
+    { key: 'purpose', label: 'What was it for?', wide: true, placeholder: 'e.g. Cab to client office — ABC Ltd' },
+    { key: 'gstin', label: 'Vendor GSTIN (if on bill)' },
+    { key: 'upiRef', label: 'UPI / transaction ref' }
+  ];
+  const empSel = self ? null : h('select', {}, employees.map((e) => h('option', { value: e.id }, `${e.name} (${e.code})`)));
+  let f = form(fields);
+  const formWrap = h('div', { hidden: true }, f.node);
+  const submitBtn = h('button', { class: 'btn-primary', disabled: true }, 'Submit claim');
+  const fill = (values) => {
+    const cur = f.read();
+    f = form(fields, { ...cur, ...values });
+    formWrap.replaceChildren(f.node);
+  };
+
+  const fileInput = h('input', { type: 'file', accept: 'image/*', onchange: async (e) => {
+    const file = e.target.files[0]; if (!file) return;
+    submitBtn.disabled = true; notes.replaceChildren(); formWrap.hidden = true;
+    try {
+      status.textContent = 'Preparing image…';
+      prepared = await prepareImage(file);
+      preview.replaceChildren(h('img', { src: prepared.previewUrl, style: 'max-width:100%;max-height:320px;border:1px solid var(--border);border-radius:8px;margin-top:10px' }));
+      status.textContent = 'Reading the screenshot… 0%';
+      try { ocrText = await readText(prepared.blob, (p) => { status.textContent = `Reading the screenshot… ${Math.round(p * 100)}%`; }); } catch (err) { ocrText = ''; }
+      const employeeId = self ? null : empSel.value;
+      const a = await capi('POST', self ? '/my/claims/analyse' : '/claims/analyse', { ocrText, imageHash: prepared.hash, employeeId });
+      fill({ amount: a.amount ?? '', expenseDate: a.date || '', merchant: a.merchant || '', category: a.category || 'other', purpose: a.purpose || '', gstin: a.gstin || '', upiRef: a.upiRef || '' });
+      formWrap.hidden = false;
+      status.textContent = ocrText.trim() ? '' : 'Could not read text from this image — please type the details.';
+      notes.replaceChildren(...[
+        a.source ? h('div', { class: a.source === 'learned' ? 'info' : 'notice', style: 'margin-top:10px' }, a.source === 'learned' ? `✓ ${a.note}` : (a.note || SOURCE_NOTE[a.source])) : null,
+        a.blocks.length ? h('div', { class: 'notice', style: 'border-color:#fecaca;background:#fef2f2;color:var(--danger)' }, h('strong', {}, 'Cannot submit: '), a.blocks.join(' ')) : null,
+        a.warnings.length ? h('div', { class: 'notice' }, a.warnings.join(' ')) : null].filter(Boolean));
+      submitBtn.disabled = a.blocks.length > 0;
+    } catch (err) { status.textContent = ''; fail(err); }
+  } });
+
+  submitBtn.onclick = async () => {
+    submitBtn.disabled = true;
+    try {
+      const v = f.read();
+      const body = { ...v, image: prepared.dataUrl, imageHash: prepared.hash, ocrText, ...(self ? {} : { employeeId: empSel.value }) };
+      const c = await capi('POST', self ? '/my/claims' : '/claims', body);
+      toast(`Claim ${c.claimNo} submitted.`);
+      onDone && onDone(c);
+    } catch (err) { fail(err); submitBtn.disabled = false; }
+  };
+
+  return h('div', {},
+    empSel && h('div', { class: 'field' }, h('label', {}, 'Employee'), empSel),
+    h('div', { class: 'field' }, h('label', {}, 'Screenshot or photo of the bill / UPI payment'), fileInput),
+    status, preview, notes, formWrap, h('div', { style: 'margin-top:12px' }, submitBtn));
+}
+
+// Employee self-service page.
+PAGES.my = async () => {
+  const [info, claims] = await Promise.all([capi('GET', '/my/info'), capi('GET', '/my/claims')]);
+  const head = pageHead('My Reimbursements', `${info.name} (${info.code}) · ${info.companyName}`);
+  if (!info.reimbursementAllowed) {
+    return h('div', {}, head, h('div', { class: 'card' }, h('p', {}, 'Reimbursement claims are not enabled for you. Please contact HR if you need to claim an expense.')),
+      claims.length ? h('div', { class: 'card' }, h('h2', {}, 'Earlier claims'), myClaimsTable(claims)) : null);
+  }
+  const uploader = claimUploader({ self: true, categories: info.categories, onDone: () => render() });
+  return h('div', {}, head,
+    h('div', { class: 'tiles' },
+      h('div', { class: 'tile' }, h('div', { class: 'k' }, 'Claimed this month'), h('div', { class: 'v' }, inr(info.claimedThisMonth))),
+      info.reimbursementLimit ? h('div', { class: 'tile' }, h('div', { class: 'k' }, 'Monthly limit'), h('div', { class: 'v' }, inr(info.reimbursementLimit))) : null,
+      h('div', { class: 'tile' }, h('div', { class: 'k' }, 'Waiting for approval'), h('div', { class: 'v' }, claims.filter((c) => c.status === 'submitted').length))),
+    h('div', { class: 'card' }, h('h2', {}, 'New claim'),
+      h('p', { class: 'help' }, 'Upload the screenshot — the amount, date, vendor and type of expense are filled in for you. Check them, say what it was for, and submit.'), uploader),
+    h('div', { class: 'card' }, h('h2', {}, 'My claims'), myClaimsTable(claims)));
+};
+
+function myClaimsTable(claims) {
+  return table([
+    { label: 'Claim', key: 'claimNo' },
+    { label: 'Date', render: (c) => dmy(c.expenseDate) },
+    { label: 'Paid to', key: 'merchant' },
+    { label: 'Type', key: 'categoryLabel' },
+    { label: 'Amount', num: true, render: (c) => num(c.amount) },
+    { label: 'Status', render: (c) => [claimPill(c), c.status === 'paid' ? h('div', { class: 'help' }, c.paidVia === 'payroll' ? `with ${monthLabel(c.paidMonth)} salary` : `on ${dmy(c.paidOn)}`) : null, c.status === 'rejected' && c.remark ? h('div', { class: 'help' }, c.remark) : null] },
+    { label: '', render: (c) => (c.status === 'submitted' ? h('button', { class: 'btn-sm btn-danger', onclick: (e) => { e.stopPropagation(); confirmBox(`Withdraw claim ${c.claimNo}?`, async () => { await capi('DELETE', `/my/claims/${c.id}`); render(); }, 'Withdraw'); } }, 'Withdraw') : '') }
+  ], claims, { onRow: (c) => modal({ title: `${c.claimNo} — ${inr(c.amount)}`, narrow: true, body: h('div', {}, h('img', { src: curl(`/files/${c.fileId}`), style: 'max-width:100%;border-radius:8px' })) }), empty: 'No claims yet.' });
+}
+
+// Review page for master / staff / client.
+PAGES.claims = async () => {
+  const meta = await capi('GET', '/claims/meta');
+  const q = state.claimFilter || (state.claimFilter = { status: 'submitted', from: '', to: '' });
+  const params = new URLSearchParams(Object.entries(q).filter(([, v]) => v)).toString();
+  const claims = await capi('GET', `/claims?${params}`);
+  const statusSel = h('select', { onchange: (e) => { q.status = e.target.value; render(); } },
+    [['submitted', 'Waiting for approval'], ['approved', 'Approved — to be paid'], ['paid', 'Paid'], ['rejected', 'Rejected'], ['all', 'All']].map(([v, l]) => h('option', { value: v }, l)));
+  statusSel.value = q.status;
+  const fromIn = h('input', { type: 'date', value: q.from, onchange: (e) => { q.from = e.target.value; render(); } });
+  const toIn = h('input', { type: 'date', value: q.to, onchange: (e) => { q.to = e.target.value; render(); } });
+  const expQs = () => new URLSearchParams(Object.entries({ from: q.from, to: q.to, status: ['approved', 'paid', 'all'].includes(q.status) ? q.status : '' }).filter(([, v]) => v)).toString();
+  const allowed = state.employees.filter((e) => e.reimbursementAllowed && isActive(e));
+
+  const review = (c) => {
+    const f = form([
+      { key: 'amount', label: 'Amount (₹)', type: 'number' },
+      { key: 'expenseDate', label: 'Date of expense', type: 'date' },
+      { key: 'merchant', label: 'Paid to (vendor)' },
+      { key: 'category', label: 'Type of expense', type: 'select', options: meta.categories.map((x) => ({ value: x.key, label: `${x.label} → ${x.ledger}` })) },
+      { key: 'purpose', label: 'Purpose', wide: true },
+      { key: 'gstin', label: 'Vendor GSTIN' },
+      { key: 'upiRef', label: 'UPI / transaction ref' },
+      { key: 'remark', label: 'Remark (shown to the employee)', wide: true }
+    ], c);
+    const sug = c.suggestion || {};
+    const ocrBox = h('pre', { style: 'white-space:pre-wrap;font-size:11px;background:#f9fafb;padding:8px;border-radius:6px;max-height:200px;overflow:auto', hidden: true });
+    const canDecide = ['submitted', 'approved'].includes(c.status);
+    modal({
+      title: `${c.claimNo} — ${c.employeeName}`,
+      body: h('div', { class: 'grid two' },
+        h('div', {}, h('a', { href: curl(`/files/${c.fileId}`), target: '_blank' }, h('img', { src: curl(`/files/${c.fileId}`), style: 'max-width:100%;border:1px solid var(--border);border-radius:8px' })),
+          h('button', { class: 'btn-sm', style: 'margin-top:8px', onclick: async () => { if (ocrBox.hidden && !ocrBox.textContent) ocrBox.textContent = (await capi('GET', `/claims/${c.id}/ocr`)).ocrText || '(no text read)'; ocrBox.hidden = !ocrBox.hidden; } }, 'Show text read from image'), ocrBox),
+        h('div', {},
+          h('p', {}, claimPill(c), ' ', h('span', { class: 'help' }, `Submitted by ${c.submittedBy} on ${dmy(c.createdAt.slice(0, 10))}`)),
+          sug.source ? h('p', { class: 'help' }, `${SOURCE_NOTE[sug.source] || ''}${sug.amount ? ` · read amount ₹${sug.amount}` : ''}`) : null,
+          (c.warnings || []).length ? h('div', { class: 'notice' }, c.warnings.join(' ')) : null,
+          f.node,
+          h('p', { class: 'help' }, 'Approving teaches the system: next time this vendor appears, the same type of expense and purpose are suggested.'))),
+      readOnly: !canEdit() && !isClient(),
+      left: [
+        ...(canEdit() && c.status !== 'paid' ? [{ label: 'Delete', cls: 'btn-danger', onClick: () => confirmBox(`Delete claim ${c.claimNo} and its receipt?`, async () => { await capi('DELETE', `/claims/${c.id}`); render(); }), close: true }] : []),
+        ...(canEdit() && ['approved', 'rejected'].includes(c.status) ? [{ label: 'Undo decision', onClick: async () => { await capi('POST', `/claims/${c.id}/undo`); toast('Back to waiting for approval.'); render(); } }] : []),
+        ...(canEdit() && c.status === 'approved' ? [{ label: 'Mark paid directly', onClick: async () => { await capi('POST', `/claims/${c.id}/mark-paid`, {}); toast('Marked as paid (outside payroll).'); render(); } }] : [])
+      ],
+      actions: canDecide ? [
+        { label: 'Reject', cls: 'btn-danger', onClick: async () => { await capi('POST', `/claims/${c.id}/reject`, { remark: f.read().remark }); toast('Claim rejected.'); render(); } },
+        { label: c.status === 'approved' ? 'Save' : 'Approve', cls: 'btn-primary', onClick: async () => { await capi('POST', `/claims/${c.id}/approve`, f.read()); toast(c.status === 'approved' ? 'Saved.' : 'Approved — it will be paid with the next payroll.'); render(); } }
+      ] : []
+    });
+  };
+
+  const onBehalf = () => {
+    if (!allowed.length) return toast('Turn on "Can claim reimbursements" for an employee first (Employees → open employee).', true);
+    const closeRef = { close: null };
+    const node = claimUploader({ self: false, categories: meta.categories, employees: allowed, onDone: () => { closeRef.close(); render(); } });
+    closeRef.close = modal({ title: 'New claim for an employee', body: node });
+  };
+
+  const total = claims.reduce((s, c) => s + Number(c.amount), 0);
+  return h('div', {},
+    pageHead('Reimbursements', `${claims.length} claim${claims.length === 1 ? '' : 's'} · ${inr(total)}`, statusSel, h('span', { class: 'help' }, 'Bill date'), fromIn, h('span', { class: 'help' }, 'to'), toIn,
+      canEdit() && h('button', { class: 'btn-primary', onclick: onBehalf }, '+ Claim for employee')),
+    h('div', { class: 'card' },
+      h('div', { class: 'toolbar', style: 'margin-bottom:12px' },
+        h('a', { class: 'btn btn-sm', href: curl(`/claims/export.csv?${expQs()}`) }, '📊 Accountant sheet (Excel)'),
+        h('a', { class: 'btn btn-sm', target: '_blank', href: curl(`/claims/receipts.pdf?${expQs()}`) }, '📄 All receipts (PDF)'),
+        h('span', { class: 'help' }, 'Exports cover approved and paid claims in the chosen dates (or the selected status).')),
+      table([
+        { label: '', render: (c) => h('img', { src: curl(`/files/${c.fileId}`), loading: 'lazy', style: 'width:44px;height:44px;object-fit:cover;border-radius:6px;border:1px solid var(--border)' }) },
+        { label: 'Claim', render: (c) => h('strong', {}, c.claimNo) },
+        { label: 'Employee', key: 'employeeName' },
+        { label: 'Bill date', render: (c) => dmy(c.expenseDate) },
+        { label: 'Paid to', key: 'merchant' },
+        { label: 'Type', key: 'categoryLabel' },
+        { label: 'Purpose', key: 'purpose' },
+        { label: 'Amount', num: true, render: (c) => num(c.amount) },
+        { label: 'Status', render: (c) => [claimPill(c), (c.warnings || []).length ? h('span', { class: 'warn-icon', title: c.warnings.join('\n') }, ' ⚠') : null] }
+      ], claims, { onRow: review, empty: 'No claims here.' })));
+};
+
 // ------------------------------------------------------------------ login & account
-const ROLE_LABEL = { master: 'Master admin', staff: 'Staff', client: 'Client' };
+const ROLE_LABEL = { master: 'Master admin', staff: 'Staff', client: 'Client', employee: 'Employee' };
 
 function showLogin(message) {
   state.user = null;
@@ -949,7 +1178,8 @@ function renderUserbox() {
     h('div', { class: 'who' }, state.user.name), h('div', { class: 'role' }, ROLE_LABEL[state.user.role]),
     h('button', { class: 'btn-sm', onclick: () => showChangePassword(false) }, 'Change password'),
     h('button', { class: 'btn-sm', onclick: logout }, 'Log out'));
-  document.querySelectorAll('#nav a[data-roles]').forEach((a) => { a.hidden = !a.dataset.roles.split(' ').includes(state.user.role); });
+  document.querySelectorAll('#nav a').forEach((a) => { a.hidden = a.dataset.roles ? !a.dataset.roles.split(' ').includes(state.user.role) : isEmployee(); });
+  document.querySelectorAll('#nav .nav-group').forEach((g) => { g.hidden = isEmployee(); });
 }
 
 // ------------------------------------------------------------------ users (master)
@@ -963,6 +1193,7 @@ function userModal(u) {
     { key: 'role', label: 'Role', type: 'select', options: [
       { value: 'staff', label: 'Staff — runs payroll & HR desk' },
       { value: 'client', label: 'Client — views own company only' },
+      { value: 'employee', label: 'Employee — submits own expense claims only' },
       { value: 'master', label: 'Master — full control' }] },
     ...(isNew ? [{ key: 'password', label: 'Temporary password', type: 'text', help: 'They must change it at first login. 8+ chars, letters and numbers.' }] : []),
     ...(isNew ? [] : [{ key: 'active', label: 'Login enabled', type: 'checkbox' }])
@@ -972,14 +1203,33 @@ function userModal(u) {
   const allLabel = h('label', { style: 'color:var(--text);display:flex;gap:6px;align-items:center;margin-bottom:8px' }, allBox, 'All companies (including ones added later)');
   const checks = state.companies.map((c) => h('label', {}, h('input', { type: 'checkbox', value: c.id, checked: (u.companyIds || []).includes(c.id) }), c.name));
   const scope = h('fieldset', {}, h('legend', {}, 'Company access'), allLabel, h('div', { class: 'checks' }, checks));
+  // Employee logins: pick company, then the employee.
+  const empCompany = h('select', {}, state.companies.map((c) => h('option', { value: c.id }, c.name)));
+  const empSel = h('select', {});
+  const loadEmps = async (selected) => {
+    const list = await api('GET', `/api/c/${empCompany.value}/employees`);
+    empSel.replaceChildren(...list.sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true })).map((e) => h('option', { value: e.id }, `${e.name} (${e.code})${e.reimbursementAllowed ? '' : ' — claims not enabled'}`)));
+    if (selected) empSel.value = selected;
+  };
+  if (u.companyIds && u.companyIds[0]) empCompany.value = u.companyIds[0];
+  empCompany.onchange = () => loadEmps();
+  const empScope = h('fieldset', {}, h('legend', {}, 'Which employee is this?'),
+    h('div', { class: 'form-grid' }, h('div', { class: 'field' }, h('label', {}, 'Company'), empCompany), h('div', { class: 'field' }, h('label', {}, 'Employee'), empSel)),
+    h('p', { class: 'help' }, 'They will only see their own reimbursement claims.'));
+  if (state.companies.length) loadEmps(u.employeeId).catch(fail);
   const sync = () => {
     const r = roleSel.value;
-    scope.hidden = r === 'master';
+    empScope.hidden = r !== 'employee';
+    scope.hidden = r === 'master' || r === 'employee';
     allLabel.hidden = r !== 'staff';
     checks.forEach((l) => { l.querySelector('input').disabled = r === 'staff' && allBox.checked; });
   };
   roleSel.addEventListener('change', sync); allBox.addEventListener('change', sync); sync();
-  const read = () => ({ ...f.read(), allCompanies: allBox.checked, companyIds: checks.map((l) => l.querySelector('input')).filter((i) => i.checked).map((i) => i.value) });
+  const read = () => {
+    const v = { ...f.read(), allCompanies: allBox.checked, companyIds: checks.map((l) => l.querySelector('input')).filter((i) => i.checked).map((i) => i.value) };
+    if (v.role === 'employee') { v.employeeId = empSel.value; v.companyIds = [empCompany.value]; }
+    return v;
+  };
 
   const left = isNew ? [] : [
     { label: 'Reset password', onClick: () => {
@@ -989,7 +1239,7 @@ function userModal(u) {
     }, close: false },
     ...(u.id === state.user.id ? [] : [{ label: 'Delete', cls: 'btn-danger', onClick: () => confirmBox(`Delete the login "${u.username}"? (Disabling it keeps their name in the history.)`, async () => { await api('DELETE', `/api/users/${u.id}`); toast('Login deleted.'); render(); }), close: true }])
   ];
-  modal({ title: isNew ? 'Add login' : `${u.name} (${u.username})`, narrow: true, body: h('div', {}, f.node, scope), left,
+  modal({ title: isNew ? 'Add login' : `${u.name} (${u.username})`, narrow: true, body: h('div', {}, f.node, scope, empScope), left,
     actions: [{ label: isNew ? 'Create login' : 'Save', cls: 'btn-primary', onClick: async () => {
       if (isNew) await api('POST', '/api/users', read()); else await api('PUT', `/api/users/${u.id}`, read());
       toast(isNew ? 'Login created. Share the username and temporary password privately.' : 'Saved.');
@@ -1001,16 +1251,17 @@ function userModal(u) {
 PAGES.users = async () => {
   const users = await api('GET', '/api/users');
   const access = (u) => (u.role === 'master' || u.allCompanies ? 'All companies' : u.companyIds.map((id) => (state.companies.find((c) => c.id === id) || {}).name).filter(Boolean).join(', ') || '—');
-  const order = { master: 0, staff: 1, client: 2 };
+  const order = { master: 0, staff: 1, client: 2, employee: 3 };
   users.sort((a, b) => order[a.role] - order[b.role] || a.name.localeCompare(b.name));
   return h('div', {}, pageHead('Users & Logins', 'Who can sign in, and what they can see.', h('button', { class: 'btn-primary', onclick: () => userModal() }, '+ Add login')),
     h('div', { class: 'info' }, h('strong', {}, 'Master'), ' — everything, incl. logins, backups, adding/deleting companies and reopening finalized payroll. ',
       h('strong', {}, 'Staff'), ' — employees, payroll, compliance files and HR desk for their companies. ',
-      h('strong', {}, 'Client'), ' — sees only their own company (payroll, payslips, reports), can record leave and raise helpdesk tickets.'),
+      h('strong', {}, 'Client'), ' — sees only their own company (payroll, payslips, reports), can record leave, raise helpdesk tickets and approve expense claims. ',
+      h('strong', {}, 'Employee'), ' — one employee: uploads bill screenshots for reimbursement and tracks them. Turn on "Can claim reimbursements" on the employee first.'),
     h('div', { class: 'card' }, table([
       { label: 'Name', render: (u) => h('strong', {}, u.name, u.id === state.user.id ? ' (you)' : '') },
       { label: 'Username', key: 'username' },
-      { label: 'Role', render: (u) => pill(u.role === 'master' ? 'approved' : u.role === 'staff' ? 'open' : 'pending', ROLE_LABEL[u.role]) },
+      { label: 'Role', render: (u) => pill(u.role === 'master' ? 'approved' : u.role === 'staff' ? 'open' : u.role === 'client' ? 'pending' : '', ROLE_LABEL[u.role]) },
       { label: 'Companies', render: access },
       { label: 'Status', render: (u) => (!u.active ? pill('rejected', 'disabled') : u.mustChangePassword ? pill('pending', 'awaiting first login') : pill('approved', 'active')) },
       { label: 'Last login', render: (u) => (u.lastLoginAt ? new Date(u.lastLoginAt).toLocaleString('en-IN') : 'never') }

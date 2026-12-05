@@ -6,11 +6,14 @@
 //            assigned to them (or all companies). Cannot manage users, delete
 //            companies, reopen a finalized payroll or restore backups.
 //   client — a client company's login. Sees only their own company: can view
-//            and download everything, record leave and raise/reply to tickets.
+//            and download everything, record leave, raise/reply to tickets
+//            and approve or reject expense claims.
+//   employee — one employee of one company. Can only submit their own
+//            reimbursement claims (receipt screenshots) and see their status.
 const crypto = require('crypto');
 const store = require('./store');
 
-const ROLES = ['master', 'staff', 'client'];
+const ROLES = ['master', 'staff', 'client', 'employee'];
 const SESSION_HOURS = Number(process.env.SESSION_HOURS) || 12;
 const COOKIE = 'payroll_session';
 const MIN_PASSWORD = 8;
@@ -105,7 +108,7 @@ const noteSuccess = (key) => failures.delete(key);
 // ---- users ----
 const publicUser = (u) => u && ({
   id: u.id, username: u.username, name: u.name, role: u.role, email: u.email || '',
-  allCompanies: u.role === 'master' || !!u.allCompanies, companyIds: u.companyIds || [],
+  allCompanies: u.role === 'master' || !!u.allCompanies, companyIds: u.companyIds || [], employeeId: u.employeeId || null,
   active: u.active !== false, mustChangePassword: !!u.mustChangePassword, lastLoginAt: u.lastLoginAt || null, createdAt: u.createdAt
 });
 

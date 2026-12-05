@@ -130,6 +130,67 @@ test('client can record leave and raise/reply to tickets, but not approve', asyn
   assert.equal((await cust('PUT', `/api/c/${ids.c1}/tickets/${t.data.id}`, { status: 'closed' })).status, 403);
 });
 
+test('reimbursement claims: employee login, OCR suggestion, approval learning, payroll and accountant sheet', async () => {
+  const emp = client();
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const png2 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==';
+  const C = `/api/c/${ids.c1}`;
+  // An employee login needs a linked employee, and can only claim once enabled.
+  assert.equal((await master('POST', '/api/users', { name: 'Ravi', username: 'ravi', role: 'employee', password: 'Ravi12345' })).status, 400);
+  assert.equal((await master('POST', '/api/users', { name: 'Ravi', username: 'ravi', role: 'employee', employeeId: ids.e1, password: 'Ravi12345' })).status, 200);
+  await emp('POST', '/api/login', { username: 'ravi', password: 'Ravi12345' });
+  await emp('POST', '/api/me/password', { currentPassword: 'Ravi12345', newPassword: 'RaviOwn123' });
+  assert.equal((await emp('GET', `${C}/employees`)).status, 403);
+  assert.equal((await emp('GET', `${C}/runs`)).status, 403);
+  assert.equal((await emp('GET', `/api/c/${ids.c2}/my/info`)).status, 404);
+  assert.equal((await emp('GET', `${C}/my/info`)).data.reimbursementAllowed, false);
+  const ocrText = 'Uber\nTrip with Uber\nTotal ₹ 342.50\n10 Nov 2026\nPaid to Uber India Systems Pvt Ltd';
+  const claim = { image: png, ocrText, amount: 342.5, expenseDate: '2026-11-10', merchant: 'Uber India Systems Pvt Ltd', category: 'local_conveyance', purpose: 'Client visit' };
+  assert.equal((await emp('POST', `${C}/my/claims`, claim)).status, 400);
+  assert.equal((await master('PUT', `${C}/employees/${ids.e1}`, { reimbursementAllowed: true, reimbursementLimit: 5000 })).status, 200);
+
+  const a = (await emp('POST', `${C}/my/claims/analyse`, { ocrText })).data;
+  assert.equal(a.amount, 342.5);
+  assert.equal(a.category, 'local_conveyance');
+  const c1 = await emp('POST', `${C}/my/claims`, { ...claim, category: 'travel', purpose: 'Meeting at ABC Ltd' });
+  assert.equal(c1.status, 200);
+  assert.equal(c1.data.claimNo, 'RB-0001');
+  // Same screenshot twice is refused.
+  assert.equal((await emp('POST', `${C}/my/claims`, claim)).status, 400);
+  // Another employee's view: client approves (correcting the category) — the system learns from it.
+  assert.equal((await emp('POST', `${C}/claims/${c1.data.id}/approve`, {})).status, 403);
+  assert.equal((await cust('POST', `${C}/claims/${c1.data.id}/approve`, { category: 'local_conveyance' })).status, 200);
+  const learned = (await emp('POST', `${C}/my/claims/analyse`, { ocrText: 'UBER INDIA SYSTEMS PVT LTD\nTotal 210\n2 Dec 2026' })).data;
+  assert.equal(learned.source, 'learned');
+  assert.equal(learned.category, 'local_conveyance');
+  assert.equal(learned.purpose, 'Meeting at ABC Ltd');
+  // A second claim can be withdrawn while pending; files are private to their owner.
+  const c2 = (await emp('POST', `${C}/my/claims`, { ...claim, image: png2, ocrText: '', amount: 90, merchant: 'Cafe', category: 'food' })).data;
+  const file = await fetch(`${base}${C}/files/${c2.fileId}`, { headers: { Cookie: '' } });
+  assert.equal(file.status, 401);
+  assert.equal((await emp('DELETE', `${C}/my/claims/${c2.id}`)).status, 200);
+
+  // Approved claims flow into the draft payroll and are marked paid on finalize.
+  const run = (await master('GET', `${C}/runs/${ids.run}`)).data;
+  const row = run.rows.find((r) => r.employeeId === ids.e1);
+  assert.equal(row.input.reimbursement, 343); // salary figures are whole rupees
+  assert.deepEqual(row.claimIds, [c1.data.id]);
+  assert.equal((await master('POST', `${C}/runs/${ids.run}/finalize`)).status, 200);
+  const mine = (await emp('GET', `${C}/my/claims`)).data;
+  assert.equal(mine[0].status, 'paid');
+  assert.equal(mine[0].paidMonth, '2026-11');
+
+  const sheet = await master('GET', `${C}/claims/export.csv?from=2026-11-01&to=2026-11-30`);
+  assert.equal(sheet.status, 200);
+  assert.match(sheet.data, /RB-0001/);
+  assert.match(sheet.data, /Ravi/);
+  assert.match(sheet.data, /Conveyance Expenses/);
+  const pdf = await fetch(`${base}${C}/claims/receipts.pdf`, { headers: { Cookie: '' } });
+  assert.equal(pdf.status, 401);
+  assert.equal((await master('POST', `${C}/runs/${ids.run}/reopen`)).status, 200);
+  assert.equal((await emp('GET', `${C}/my/claims`)).data[0].status, 'approved');
+});
+
 test('only master manages users, companies and backups', async () => {
   assert.equal((await staff('GET', '/api/users')).status, 403);
   assert.equal((await staff('POST', '/api/companies', { name: 'Nope' })).status, 403);

@@ -11,7 +11,7 @@ const DATA_DIR = process.env.PAYROLL_DATA_DIR || path.join(__dirname, 'data');
 if (!USE_DB) fs.mkdirSync(DATA_DIR, { recursive: true });
 
 // Business data (included in backups). `users` and `audit` are handled apart.
-const COLLECTIONS = ['companies', 'employees', 'runs', 'leaves', 'holidays', 'tickets', 'announcements', 'loans'];
+const COLLECTIONS = ['companies', 'employees', 'runs', 'leaves', 'holidays', 'tickets', 'announcements', 'loans', 'claims', 'expenseMemory'];
 const SYSTEM_COLLECTIONS = ['users', 'audit', 'secrets'];
 
 const fileFor = (name) => path.join(DATA_DIR, `${name}.json`);
@@ -114,6 +114,42 @@ function removeWhere(name, pred) {
   });
 }
 
+// Insert a record built from the current collection (e.g. next serial number),
+// inside the write queue so two requests can't get the same number.
+function insertWith(name, build) {
+  return mutate(name, (records) => {
+    const rec = { ...build(records), id: newId(), createdAt: now(), updatedAt: now() };
+    records.push(rec);
+    return rec;
+  });
+}
+
+// ---- binary files (receipt images): Postgres table, or data/files/ locally ----
+const FILES_DIR = path.join(DATA_DIR, 'files');
+const safeId = (id) => { if (!/^[a-f0-9-]{36}$/.test(String(id))) throw new Error('bad file id'); return id; };
+async function putFile(mime, buffer) {
+  const id = newId();
+  if (USE_DB) await db.putFile(id, mime, buffer);
+  else {
+    fs.mkdirSync(FILES_DIR, { recursive: true });
+    fs.writeFileSync(path.join(FILES_DIR, id), buffer);
+    fs.writeFileSync(path.join(FILES_DIR, `${id}.mime`), mime);
+  }
+  return id;
+}
+async function getFile(id) {
+  safeId(id);
+  if (USE_DB) return db.getFile(id);
+  try {
+    return { data: fs.readFileSync(path.join(FILES_DIR, id)), mime: fs.readFileSync(path.join(FILES_DIR, `${id}.mime`), 'utf8') };
+  } catch (e) { return null; }
+}
+async function deleteFile(id) {
+  safeId(id);
+  if (USE_DB) return db.deleteFile(id);
+  for (const f of [id, `${id}.mime`]) { try { fs.unlinkSync(path.join(FILES_DIR, f)); } catch (e) { /* gone */ } }
+}
+
 // Append to a capped log (newest last).
 function append(name, entry, cap) {
   return mutate(name, (records) => {
@@ -129,5 +165,5 @@ function replaceAll(name, records) {
 
 module.exports = {
   COLLECTIONS, SYSTEM_COLLECTIONS, usingDatabase: USE_DB,
-  list, get, insert, insertMany, update, remove, removeWhere, append, replaceAll, newId, now
+  transform: mutate, list, get, insert, insertMany, insertWith, update, remove, removeWhere, append, replaceAll, putFile, getFile, deleteFile, newId, now
 };

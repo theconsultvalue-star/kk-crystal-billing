@@ -9,6 +9,7 @@ const auth = require('./auth');
 const engine = require('./engine');
 const reports = require('./reports');
 const pdf = require('./pdf');
+const expenses = require('./expenses');
 
 const app = express();
 const PORT = process.env.PORT || process.env.PAYROLL_PORT || 4322;
@@ -21,7 +22,7 @@ app.use((req, res, next) => {
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
     'Referrer-Policy': 'same-origin',
-    'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    'Content-Security-Policy': "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
   });
   if (req.secure) res.set('Strict-Transport-Security', 'max-age=31536000');
   if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store');
@@ -32,6 +33,11 @@ const jsonSmall = express.json({ limit: '5mb' });
 const jsonLarge = express.json({ limit: '100mb' });
 app.use((req, res, next) => (req.path === '/api/restore' ? jsonLarge : jsonSmall)(req, res, next));
 app.use(express.static(path.join(__dirname, 'public')));
+// Text recognition (OCR) runs in the user's browser; serve its files from here.
+const vendor = (pkgPath) => path.dirname(require.resolve(pkgPath));
+app.use('/vendor/tesseract', express.static(path.join(vendor('tesseract.js/package.json'), 'dist'), { maxAge: '7d' }));
+app.use('/vendor/tesseract-core', express.static(vendor('tesseract.js-core/package.json'), { maxAge: '7d' }));
+app.use('/vendor/tessdata', express.static(path.join(vendor('@tesseract.js-data/eng/package.json'), '4.0.0_best_int'), { maxAge: '30d' }));
 
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
@@ -138,6 +144,7 @@ function cleanUserInput(body, { creating } = {}) {
   if ('allCompanies' in body) u.allCompanies = !!body.allCompanies;
   if ('companyIds' in body) u.companyIds = Array.isArray(body.companyIds) ? body.companyIds.map(String) : [];
   if ('active' in body) u.active = !!body.active;
+  if ('employeeId' in body) u.employeeId = body.employeeId ? String(body.employeeId) : null;
   return u;
 }
 
@@ -149,11 +156,23 @@ async function assertMasterRemains(changingId, next) {
 
 function validateScope(u) {
   if (u.role === 'master') { u.allCompanies = true; u.companyIds = []; }
-  if (u.role === 'client') {
+  if (u.role === 'client' || u.role === 'employee') {
     u.allCompanies = false;
     if (!u.companyIds || !u.companyIds.length) throw bad('Pick the company (or companies) this client can see.');
   }
   if (u.role === 'staff' && !u.allCompanies && (!u.companyIds || !u.companyIds.length)) throw bad('Give staff access to all companies or pick at least one.');
+  if (u.role !== 'employee') u.employeeId = null;
+}
+
+// An employee login is tied to one employee record of one company.
+async function validateEmployeeLink(u, selfId) {
+  if (u.role !== 'employee') return;
+  const emp = u.employeeId ? await store.get('employees', u.employeeId) : null;
+  if (!emp) throw bad('Pick the employee this login belongs to.');
+  u.companyIds = [emp.companyId];
+  u.allCompanies = false;
+  const taken = (await store.list('users')).find((x) => x.id !== selfId && x.role === 'employee' && x.employeeId === emp.id);
+  if (taken) throw bad(`${emp.name} already has a login ("${taken.username}").`);
 }
 
 app.get('/api/users', masterOnly, wrap(async (req, res) => {
@@ -162,6 +181,7 @@ app.get('/api/users', masterOnly, wrap(async (req, res) => {
 
 app.post('/api/users', masterOnly, wrap(async (req, res) => {
   const u = { allCompanies: false, companyIds: [], active: true, ...cleanUserInput(req.body || {}, { creating: true }) };
+  await validateEmployeeLink(u);
   validateScope(u);
   if (await auth.findByUsername(u.username)) throw bad(`Username "${u.username}" is taken.`);
   const weak = auth.checkPasswordStrength((req.body || {}).password);
@@ -176,6 +196,7 @@ app.put('/api/users/:id', masterOnly, wrap(async (req, res) => {
   const patch = cleanUserInput(req.body || {});
   if (patch.username && patch.username !== cur.username && await auth.findByUsername(patch.username)) throw bad(`Username "${patch.username}" is taken.`);
   const next = { ...cur, ...patch };
+  await validateEmployeeLink(next, cur.id);
   validateScope(next);
   await assertMasterRemains(cur.id, next);
   // Disabling or changing role/access ends their open sessions.
@@ -252,6 +273,7 @@ const COMPANY_DEFAULTS = {
 
 app.get('/api/companies', wrap(async (req, res) => {
   const companies = (await store.list('companies')).filter((c) => auth.canAccessCompany(req.user, c.id));
+  if (req.user.role === 'employee') return res.json(companies.map((c) => ({ id: c.id, name: c.name })));
   const employees = await store.list('employees');
   res.json(companies.map((c) => ({ ...c, employeeCount: employees.filter((e) => e.companyId === c.id && !e.exitDate).length })));
 }));
@@ -298,7 +320,9 @@ app.delete('/api/companies/:id', masterOnly, wrap(async (req, res) => {
 // All /api/c/:cid/* routes are scoped to one company the user may access.
 // Clients may read everything, and only change: record leave, raise tickets
 // and reply to tickets. Reopening a finalized payroll is master-only.
-const CLIENT_WRITES = [/^POST \/tickets$/, /^POST \/tickets\/[^/]+\/comments$/, /^POST \/leaves$/];
+const CLIENT_WRITES = [/^POST \/tickets$/, /^POST \/tickets\/[^/]+\/comments$/, /^POST \/leaves$/, /^POST \/claims\/[^/]+\/(approve|reject)$/, /^POST \/claims\/analyse$/];
+// Employees may only use their self-service routes (and view their own receipt images).
+const EMPLOYEE_ROUTES = [/^(GET|POST) \/my\/(info|claims|claims\/analyse)$/, /^DELETE \/my\/claims\/[^/]+$/, /^GET \/files\/[^/]+$/];
 const MASTER_WRITES = [/^POST \/runs\/[^/]+\/reopen$/];
 const scoped = express.Router({ mergeParams: true });
 app.use('/api/c/:cid', wrap(async (req, res, next) => {
@@ -306,8 +330,11 @@ app.use('/api/c/:cid', wrap(async (req, res, next) => {
   const company = await store.get('companies', req.params.cid);
   if (!company) throw notFound('Company not found');
   req.company = { ...COMPANY_DEFAULTS, ...company };
+  const sig = `${req.method} ${req.path}`;
+  if (req.user.role === 'employee') {
+    if (!EMPLOYEE_ROUTES.some((r) => r.test(sig))) throw forbidden('Your login can only submit and view your own reimbursement claims.');
+  } else if (/^\/my\//.test(req.path)) throw notFound();
   if (req.method !== 'GET') {
-    const sig = `${req.method} ${req.path}`;
     if (MASTER_WRITES.some((r) => r.test(sig)) && !auth.isMaster(req.user)) throw forbidden('Only the master login can reopen a finalized payroll.');
     if (req.user.role === 'client' && !CLIENT_WRITES.some((r) => r.test(sig))) throw forbidden('Your login can view this company but not change it.');
   }
@@ -315,7 +342,7 @@ app.use('/api/c/:cid', wrap(async (req, res, next) => {
 }), scoped);
 
 // ---------------------------------------------------------------- employees
-const EMP_BOOL = ['pfApplicable', 'esiApplicable', 'ptApplicable', 'lwfApplicable', 'epsEligible', 'pfOnActual', 'esiContinueCover', 'disabled'];
+const EMP_BOOL = ['reimbursementAllowed', 'pfApplicable', 'esiApplicable', 'ptApplicable', 'lwfApplicable', 'epsEligible', 'pfOnActual', 'esiContinueCover', 'disabled'];
 
 const EMP_OPTIONS = {
   maritalStatus: ['Single', 'Married', 'Widowed', 'Divorced', 'Separated'],
@@ -383,7 +410,7 @@ function cleanEmployee(body) {
     for (const [k, v] of Object.entries(e.leaveOpening)) lo[k] = Number(v) || 0;
     e.leaveOpening = lo;
   }
-  for (const k of ['vpfPercent', 'taxDeductions', 'ctcAnnual']) if (k in e) e[k] = Number(e[k]) || 0;
+  for (const k of ['vpfPercent', 'taxDeductions', 'ctcAnnual', 'reimbursementLimit']) if (k in e) e[k] = Number(e[k]) || 0;
   for (const k of ['fatherName', 'motherName', 'spouseName']) if (k in e) e[k] = String(e[k] ?? '').trim();
   if ('category' in e) e.category = CATEGORY_ALIASES[String(e.category || '').trim().toLowerCase()] || pickOption(EMP_OPTIONS.category, e.category);
   for (const k of ['maritalStatus', 'religion']) if (k in e) e[k] = pickOption(EMP_OPTIONS[k], e[k]);
@@ -685,6 +712,269 @@ crud('loans', {
 
 const loanRecovered = (loan, exceptRunId) => (loan.recoveries || []).filter((r) => r.runId !== exceptRunId).reduce((s, r) => s + r.amount, 0);
 
+// ---------------------------------------------------------------- reimbursement claims
+// Employees upload a receipt / UPI screenshot. The browser reads its text
+// (OCR) and the server suggests amount, date, vendor and category — using what
+// it has learned from earlier approved claims. Approved claims are paid with
+// the next payroll (or marked paid directly) and exported for the accountant.
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const claimNo = (n) => `RB-${String(n).padStart(4, '0')}`;
+
+function decodeImage(dataUrl) {
+  const m = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(String(dataUrl || ''));
+  if (!m) throw bad('Attach the receipt as a JPG or PNG image.');
+  const buf = Buffer.from(m[2], 'base64');
+  if (buf.length > MAX_IMAGE_BYTES) throw bad('That image is too large (max 4 MB).');
+  return { mime: m[1], buf };
+}
+
+const companyMemory = (cid) => store.list('expenseMemory', (m) => m.companyId === cid);
+
+// Checks that block a claim (same screenshot / same transaction already claimed),
+// and checks that only warn (possible duplicate, over the monthly limit, old bill).
+async function claimChecks(company, emp, data, selfId) {
+  const claims = await store.list('claims', (c) => c.companyId === company.id && c.id !== selfId && c.status !== 'rejected');
+  const blocks = [], warnings = [];
+  const hashes = [data.imageHash, data.fileHash].filter(Boolean);
+  if (hashes.length) {
+    const same = claims.find((c) => hashes.some((x) => x === c.imageHash || x === c.fileHash));
+    if (same) blocks.push(`This exact screenshot was already submitted in ${same.claimNo} (${same.employeeName}, ${same.expenseDate || 'no date'}).`);
+  }
+  if (data.upiRef) {
+    const same = claims.find((c) => c.upiRef && c.upiRef === data.upiRef);
+    if (same) blocks.push(`Transaction ${data.upiRef} is already claimed in ${same.claimNo}.`);
+  }
+  if (data.amount && data.expenseDate && data.merchantKey) {
+    const same = claims.find((c) => c.merchantKey === data.merchantKey && Number(c.amount) === Number(data.amount) && c.expenseDate === data.expenseDate);
+    if (same) warnings.push(`Possible duplicate of ${same.claimNo}: same vendor, amount and date.`);
+  }
+  if (data.expenseDate) {
+    const today = new Date().toISOString().slice(0, 10);
+    if (data.expenseDate > today) blocks.push('The expense date is in the future.');
+    else if ((Date.parse(today) - Date.parse(data.expenseDate)) / 86400000 > 90) warnings.push('Bill is more than 90 days old.');
+  }
+  const limit = Number(emp.reimbursementLimit) || 0;
+  if (limit && data.amount && data.expenseDate) {
+    const month = data.expenseDate.slice(0, 7);
+    const used = claims.filter((c) => c.employeeId === emp.id && (c.expenseDate || '').startsWith(month)).reduce((s, c) => s + Number(c.amount || 0), 0);
+    if (used + Number(data.amount) > limit) warnings.push(`Over the monthly limit of ₹${limit.toLocaleString('en-IN')} (₹${(used + Number(data.amount)).toLocaleString('en-IN')} claimed for ${month}).`);
+  }
+  return { blocks, warnings };
+}
+
+function cleanClaimFields(body) {
+  const f = {};
+  if ('amount' in body) { f.amount = Math.round((Number(body.amount) || 0) * 100) / 100; if (f.amount <= 0) throw bad('Enter the amount.'); }
+  if ('expenseDate' in body) { f.expenseDate = String(body.expenseDate || ''); if (!DATE_RE.test(f.expenseDate)) throw bad('Enter the expense date.'); }
+  if ('category' in body) { f.category = expenses.CATEGORY_KEYS.includes(body.category) ? body.category : 'other'; }
+  for (const k of ['merchant', 'purpose', 'gstin', 'upiRef', 'notes']) if (k in body) f[k] = String(body[k] || '').trim().slice(0, 300);
+  if (f.gstin) f.gstin = f.gstin.toUpperCase();
+  if ('merchant' in f) f.merchantKey = expenses.merchantKey(f.merchant);
+  return f;
+}
+
+async function analyseFor(req, employeeId) {
+  const { ocrText, imageHash } = req.body || {};
+  const emp = await store.get('employees', employeeId);
+  if (!emp || emp.companyId !== req.company.id) throw bad('Choose an employee.');
+  const a = expenses.analyse(ocrText, await companyMemory(req.company.id), emp.id);
+  const checks = await claimChecks(req.company, emp, { imageHash, upiRef: a.upiRef, amount: a.amount, expenseDate: a.date, merchantKey: a.merchantKey });
+  return { ...a, ...checks };
+}
+
+async function createClaim(req, employeeId) {
+  const body = req.body || {};
+  const emp = await store.get('employees', employeeId);
+  if (!emp || emp.companyId !== req.company.id) throw bad('Choose an employee.');
+  if (!emp.reimbursementAllowed) throw bad(`Reimbursement claims are not enabled for ${emp.name}.`);
+  const fields = cleanClaimFields({ category: 'other', ...body });
+  for (const k of ['amount', 'expenseDate']) if (!fields[k]) throw bad(k === 'amount' ? 'Enter the amount.' : 'Enter the expense date.');
+  const imageHash = /^[a-f0-9]{64}$/.test(body.imageHash || '') ? body.imageHash : null;
+  const ocrText = String(body.ocrText || '').slice(0, 20000);
+  const suggestion = expenses.analyse(ocrText, await companyMemory(req.company.id), emp.id);
+  // imageHash: of the original file (from the browser); fileHash: of the bytes uploaded.
+  const { mime, buf } = decodeImage(body.image);
+  const fileHash = require('crypto').createHash('sha256').update(buf).digest('hex');
+  const checks = await claimChecks(req.company, emp, { ...fields, imageHash, fileHash });
+  if (checks.blocks.length) throw bad(checks.blocks.join(' '));
+  const fileId = await store.putFile(mime, buf);
+  return store.insertWith('claims', (records) => {
+    const n = records.filter((c) => c.companyId === req.company.id).reduce((m, c) => Math.max(m, c.seq || 0), 0) + 1;
+    return {
+      companyId: req.company.id, seq: n, claimNo: claimNo(n), employeeId: emp.id, employeeName: emp.name, employeeCode: emp.code,
+      ...fields, fileId, imageHash: imageHash || fileHash, fileHash, ocrText, status: 'submitted', warnings: checks.warnings,
+      suggestion: { amount: suggestion.amount, date: suggestion.date, merchant: suggestion.merchant, category: suggestion.category, source: suggestion.source, confidence: suggestion.confidence },
+      submittedBy: req.user.name, submittedByRole: req.user.role
+    };
+  });
+}
+
+const publicClaim = (c) => { const { ocrText, ...rest } = c; return { ...rest, categoryLabel: expenses.categoryOf(c.category).label, ledger: expenses.categoryOf(c.category).ledger }; };
+
+scoped.get('/claims/meta', (req, res) => res.json({ categories: expenses.CATEGORIES }));
+
+scoped.post('/claims/analyse', wrap(async (req, res) => res.json(await analyseFor(req, (req.body || {}).employeeId))));
+
+scoped.get('/claims', wrap(async (req, res) => {
+  const { status, from, to } = req.query;
+  const list = await store.list('claims', (c) => c.companyId === req.company.id &&
+    (!status || status === 'all' || c.status === status) && (!from || (c.expenseDate || '') >= from) && (!to || (c.expenseDate || '') <= to));
+  res.json(list.sort((a, b) => (b.seq || 0) - (a.seq || 0)).map(publicClaim));
+}));
+
+scoped.get('/claims/:id/ocr', wrap(async (req, res) => {
+  const c = await store.get('claims', req.params.id);
+  if (!c || c.companyId !== req.company.id) throw notFound();
+  res.json({ ocrText: c.ocrText || '' });
+}));
+
+scoped.post('/claims', wrap(async (req, res) => {
+  res.json(publicClaim(await createClaim(req, (req.body || {}).employeeId)));
+}));
+
+async function loadClaim(req) {
+  const c = await store.get('claims', req.params.id);
+  if (!c || c.companyId !== req.company.id) throw notFound('Claim not found');
+  return c;
+}
+
+scoped.post('/claims/:id/approve', wrap(async (req, res) => {
+  const c = await loadClaim(req);
+  if (!['submitted', 'approved'].includes(c.status)) throw bad(`This claim is already ${c.status}.`);
+  const fields = cleanClaimFields(req.body || {});
+  const next = { ...c, ...fields, status: 'approved', approvedBy: req.user.name, approvedAt: store.now(), remark: (req.body || {}).remark || '' };
+  if (!next.amount || !next.expenseDate) throw bad('Amount and expense date are needed to approve.');
+  const saved = await store.update('claims', c.id, next);
+  // Learn: vendor → category / purpose, so next month it is recognised.
+  await store.transform('expenseMemory', (records) => {
+    const mine = records.filter((m) => m.companyId === req.company.id);
+    const learned = expenses.learn(mine.map((m) => ({ ...m })), saved);
+    const others = records.filter((m) => m.companyId !== req.company.id);
+    records.splice(0, records.length, ...others, ...learned.map((m) => ({ ...m, companyId: req.company.id, id: m.id || store.newId() })));
+  });
+  res.json(publicClaim(saved));
+}));
+
+scoped.post('/claims/:id/reject', wrap(async (req, res) => {
+  const c = await loadClaim(req);
+  if (c.status === 'paid') throw bad('This claim has already been paid.');
+  res.json(publicClaim(await store.update('claims', c.id, { status: 'rejected', rejectedBy: req.user.name, rejectedAt: store.now(), remark: (req.body || {}).remark || '' })));
+}));
+
+scoped.post('/claims/:id/mark-paid', wrap(async (req, res) => {
+  const c = await loadClaim(req);
+  if (c.status !== 'approved') throw bad('Only approved, unpaid claims can be marked paid.');
+  const date = DATE_RE.test((req.body || {}).date || '') ? req.body.date : new Date().toISOString().slice(0, 10);
+  res.json(publicClaim(await store.update('claims', c.id, { status: 'paid', paidVia: 'direct', paidOn: date, paidMonth: date.slice(0, 7), paidBy: req.user.name })));
+}));
+
+scoped.post('/claims/:id/undo', wrap(async (req, res) => {
+  const c = await loadClaim(req);
+  if (c.status === 'paid' && c.paidVia === 'payroll') throw bad(`Paid with the ${c.paidMonth} payroll — reopen that payroll first.`);
+  res.json(publicClaim(await store.update('claims', c.id, (cur) => {
+    const { approvedBy, approvedAt, rejectedBy, rejectedAt, paidVia, paidOn, paidMonth, paidBy, ...rest } = cur;
+    return { ...rest, status: 'submitted' };
+  })));
+}));
+
+scoped.delete('/claims/:id', wrap(async (req, res) => {
+  const c = await loadClaim(req);
+  if (c.status === 'paid') throw bad('A paid claim cannot be deleted.');
+  await store.remove('claims', c.id);
+  if (c.fileId) await store.deleteFile(c.fileId);
+  res.json({ ok: true });
+}));
+
+// Receipt image (staff/client: any claim of the company; employee: own claims only).
+scoped.get('/files/:fid', wrap(async (req, res) => {
+  const claim = (await store.list('claims', (c) => c.companyId === req.company.id && c.fileId === req.params.fid))[0];
+  if (!claim || (req.user.role === 'employee' && claim.employeeId !== req.user.employeeId)) throw notFound();
+  const file = await store.getFile(req.params.fid);
+  if (!file) throw notFound();
+  res.set('Cache-Control', 'private, max-age=86400').type(file.mime).send(file.data);
+}));
+
+function claimsForExport(list, q) {
+  const statuses = q.status === 'all' ? null : (q.status ? [q.status] : ['approved', 'paid']);
+  return list.filter((c) => (!statuses || statuses.includes(c.status)) && (!q.from || (c.expenseDate || '') >= q.from) && (!q.to || (c.expenseDate || '') <= q.to))
+    .sort((a, b) => (a.expenseDate || '').localeCompare(b.expenseDate || '') || a.seq - b.seq);
+}
+
+// Sheet for the accountant: one row per claim + totals by ledger.
+scoped.get('/claims/export.csv', wrap(async (req, res) => {
+  const emps = new Map((await store.list('employees', (e) => e.companyId === req.company.id)).map((e) => [e.id, e]));
+  const list = claimsForExport(await store.list('claims', (c) => c.companyId === req.company.id), req.query);
+  const dmy = (iso) => (iso ? iso.slice(0, 10).split('-').reverse().join('-') : '');
+  const rows = list.map((c) => {
+    const e = emps.get(c.employeeId) || {};
+    const cat = expenses.categoryOf(c.category);
+    return [c.claimNo, dmy(c.expenseDate), c.employeeCode || e.code, c.employeeName || e.name, e.department || '', c.merchant, c.gstin, cat.label, cat.ledger, c.purpose,
+      Number(c.amount).toFixed(2), c.status, c.approvedBy || '', dmy(c.approvedAt), c.paidVia === 'payroll' ? `With ${c.paidMonth} salary` : c.paidVia === 'direct' ? `Paid directly ${dmy(c.paidOn)}` : '', c.upiRef || ''];
+  });
+  const total = list.reduce((s, c) => s + Number(c.amount), 0);
+  rows.push([], ['', '', '', '', '', '', '', '', 'TOTAL', '', total.toFixed(2)], [], ['Summary by expense ledger']);
+  const byLedger = {};
+  for (const c of list) { const l = expenses.categoryOf(c.category).ledger; byLedger[l] = (byLedger[l] || 0) + Number(c.amount); }
+  for (const [l, amt] of Object.entries(byLedger).sort()) rows.push(['', '', '', '', '', '', '', '', l, '', amt.toFixed(2)]);
+  const header = ['Claim No', 'Expense Date', 'Emp Code', 'Employee Name', 'Department', 'Vendor / Paid To', 'Vendor GSTIN', 'Nature of Expense', 'Expense Ledger', 'Purpose',
+    'Amount (Rs)', 'Status', 'Approved By', 'Approved On', 'Payment', 'UPI / Txn Ref'];
+  const period = `${req.query.from || 'start'}_to_${req.query.to || 'date'}`;
+  res.type('text/csv').attachment(`${(req.company.name || 'company').replace(/[^\w]+/g, '_')}_Reimbursements_${period}.csv`).send('﻿' + reports.toCsv(header, rows));
+}));
+
+// All receipts in one PDF (one page per claim) — the accountant's supporting documents.
+scoped.get('/claims/receipts.pdf', wrap(async (req, res) => {
+  const list = claimsForExport(await store.list('claims', (c) => c.companyId === req.company.id), req.query);
+  const items = [];
+  for (const c of list) items.push({ claim: { ...c, categoryLabel: expenses.categoryOf(c.category).label, ledger: expenses.categoryOf(c.category).ledger }, file: c.fileId ? await store.getFile(c.fileId) : null });
+  const buf = await pdf.receiptsPdf(req.company, items, { from: req.query.from, to: req.query.to });
+  res.type('application/pdf').set('Content-Disposition', `inline; filename="Receipts_${req.query.from || ''}_${req.query.to || ''}.pdf"`).send(buf);
+}));
+
+// ---- employee self-service (role "employee": only these routes) ----
+async function myEmployee(req) {
+  const emp = await store.get('employees', req.user.employeeId);
+  if (!emp || emp.companyId !== req.company.id) throw notFound('Your employee record was not found. Contact HR.');
+  return emp;
+}
+
+scoped.get('/my/info', wrap(async (req, res) => {
+  const emp = await myEmployee(req);
+  const month = new Date().toISOString().slice(0, 7);
+  const claims = await store.list('claims', (c) => c.employeeId === emp.id);
+  res.json({
+    name: emp.name, code: emp.code, companyName: req.company.name, reimbursementAllowed: !!emp.reimbursementAllowed,
+    reimbursementLimit: Number(emp.reimbursementLimit) || 0,
+    claimedThisMonth: claims.filter((c) => c.status !== 'rejected' && (c.expenseDate || '').startsWith(month)).reduce((s, c) => s + Number(c.amount), 0),
+    categories: expenses.CATEGORIES
+  });
+}));
+
+scoped.get('/my/claims', wrap(async (req, res) => {
+  const emp = await myEmployee(req);
+  res.json((await store.list('claims', (c) => c.employeeId === emp.id)).sort((a, b) => b.seq - a.seq).map(publicClaim));
+}));
+
+scoped.post('/my/claims/analyse', wrap(async (req, res) => {
+  const emp = await myEmployee(req);
+  res.json(await analyseFor(req, emp.id));
+}));
+
+scoped.post('/my/claims', wrap(async (req, res) => {
+  const emp = await myEmployee(req);
+  res.json(publicClaim(await createClaim(req, emp.id)));
+}));
+
+scoped.delete('/my/claims/:id', wrap(async (req, res) => {
+  const emp = await myEmployee(req);
+  const c = await store.get('claims', req.params.id);
+  if (!c || c.employeeId !== emp.id) throw notFound();
+  if (c.status !== 'submitted') throw bad('Only claims that are still waiting for approval can be withdrawn.');
+  await store.remove('claims', c.id);
+  if (c.fileId) await store.deleteFile(c.fileId);
+  res.json({ ok: true });
+}));
+
 // ---------------------------------------------------------------- payroll runs
 function sumTotals(rows) {
   const t = { employees: rows.length, gross: 0, net: 0, deductions: 0, pfEmployee: 0, vpf: 0, esiEmployee: 0, pt: 0, lwfEmployee: 0, tds: 0, loan: 0, other: 0, epfWages: 0, eps: 0, employerEpf: 0, edli: 0, esiEmployer: 0, lwfEmployer: 0, employerCost: 0 };
@@ -706,6 +996,8 @@ async function recomputeRun(run, company) {
   const holidays = await store.list('holidays', (h) => h.companyId === company.id);
   const leaves = await store.list('leaves', (l) => l.companyId === company.id && l.status === 'approved');
   const loans = await store.list('loans', (l) => l.companyId === company.id);
+  const monthEndIso = engine.monthEnd(run.month);
+  const claims = await store.list('claims', (c) => c.companyId === company.id && c.status === 'approved' && (c.expenseDate || '') <= monthEndIso);
   const unpaid = new Set(leaveTypesOf(company).filter((t) => !t.paid).map((t) => t.code));
   const from = engine.monthStart(run.month), to = engine.monthEnd(run.month);
   const prevRows = new Map((run.rows || []).map((r) => [r.employeeId, r]));
@@ -724,7 +1016,11 @@ async function recomputeRun(run, company) {
           .filter((l) => l.employeeId === emp.id && l.startMonth <= run.month)
           .reduce((s, l) => s + Math.max(0, Math.min(l.emi, l.amount - loanRecovered(l, run.id))), 0);
       }
-      return { employeeId: emp.id, input, emp, result: engine.computeEmployeePay(emp, company, run.month, input) };
+      // Approved, unpaid reimbursement claims are paid with this payroll.
+      const myClaims = claims.filter((c) => c.employeeId === emp.id);
+      const claimIds = input.reimbManual ? [] : myClaims.map((c) => c.id);
+      if (!input.reimbManual) input.reimbursement = Math.round(myClaims.reduce((s, c) => s + Number(c.amount || 0), 0));
+      return { employeeId: emp.id, input, emp, claimIds, result: engine.computeEmployeePay(emp, company, run.month, input) };
     });
   return { ...run, rows, totals: sumTotals(rows), challan: engine.pfChallan(rows), esiSummary: engine.esiSummary(rows) };
 }
@@ -772,8 +1068,9 @@ scoped.put('/runs/:rid', wrap(async (req, res) => {
       else input[k] = Math.max(0, Number(u[k]) || 0);
       if (k === 'lopDays') input.lopManual = true;
       if (k === 'loanRecovery') input.loanManual = true;
+      if (k === 'reimbursement') input.reimbManual = true;
     }
-    if (u.resetAuto) { delete input.lopManual; delete input.loanManual; }
+    if (u.resetAuto) { delete input.lopManual; delete input.loanManual; delete input.reimbManual; }
     return { ...r, input };
   });
   res.json(await store.update('runs', run.id, await recomputeRun({ ...run, rows }, req.company)));
@@ -797,6 +1094,12 @@ scoped.post('/runs/:rid/finalize', wrap(async (req, res) => {
       await store.update('loans', loan.id, (cur) => ({ ...cur, recoveries: [...(cur.recoveries || []).filter((x) => x.runId !== run.id), { runId: run.id, month: run.month, amount: take }] }));
     }
   }
+  // Mark the reimbursement claims included in this payroll as paid.
+  for (const row of run.rows) {
+    for (const id of row.claimIds || []) {
+      await store.update('claims', id, (cur) => (cur.status === 'approved' ? { ...cur, status: 'paid', paidVia: 'payroll', paidRunId: run.id, paidMonth: run.month, paidOn: store.now().slice(0, 10) } : cur));
+    }
+  }
   res.json(await store.update('runs', run.id, { ...run, status: 'finalized', finalizedAt: store.now() }));
 }));
 
@@ -805,6 +1108,9 @@ scoped.post('/runs/:rid/reopen', wrap(async (req, res) => {
   if (run.status !== 'finalized') throw bad('Only a finalized payroll can be reopened.');
   const loans = await store.list('loans', (l) => l.companyId === req.company.id && (l.recoveries || []).some((x) => x.runId === run.id));
   for (const loan of loans) await store.update('loans', loan.id, (cur) => ({ ...cur, recoveries: cur.recoveries.filter((x) => x.runId !== run.id) }));
+  for (const c of await store.list('claims', (x) => x.paidRunId === run.id)) {
+    await store.update('claims', c.id, (cur) => { const { paidVia, paidRunId, paidMonth, paidOn, ...rest } = cur; return { ...rest, status: 'approved' }; });
+  }
   res.json(await store.update('runs', run.id, { ...run, status: 'draft', finalizedAt: null }));
 }));
 

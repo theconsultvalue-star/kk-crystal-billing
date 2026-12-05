@@ -15,7 +15,8 @@ It only lives in the same GitHub repository, in the `payroll/` folder.
 |---|---|---|
 | **Master** | You | Everything: create/delete companies, create and disable logins, reset passwords, reopen a finalized payroll, download/restore backups, see the audit log. |
 | **Staff** | Your 1–2 internal people | Employees, payroll runs, PF/ESI/PT/TDS files, payslips, leave approval, helpdesk, notices, loans, letters, company settings. Works on all companies or only the ones you assign. Cannot manage logins or backups. |
-| **Client** | Your client | Sees **only their own company**. Can view and download payroll, payslips and reports, record leave requests, and raise or reply to helpdesk tickets. Cannot change anything else. |
+| **Client** | Your client | Sees **only their own company**. Can view and download payroll, payslips and reports, record leave requests, and raise or reply to helpdesk tickets, and approve or reject expense claims. Cannot change anything else. |
+| **Employee** | An employee who claims expenses | Sees **only their own reimbursement claims**: uploads a bill or UPI screenshot, checks the details filled in from it, submits, and tracks status. One login per employee, linked to their employee record. |
 
 How logins work:
 - You create every login from **Users & Logins** and give each person a temporary password. They must set their own password at first sign-in.
@@ -103,5 +104,14 @@ Without `DATABASE_URL`, data is stored as JSON files in `payroll/data/`. The fir
   - Loans and advances
   - Letters: offer, appointment, salary certificate, experience, relieving. Templates are editable.
   - Full & Final settlement (gratuity, leave encashment, recoveries)
+
+- **Reimbursements:**
+  - Turn on **Can claim reimbursements** for each employee who may claim, with an optional monthly limit. Over-limit claims are flagged, not blocked.
+  - The employee (or staff on their behalf) uploads a screenshot. The text is read **in the browser**, so the image goes to no outside service. Amount, date, vendor, GSTIN, UPI ref and expense type are filled in.
+  - **Learning:** each approval remembers the vendor, the type of expense and the purpose (per employee). A later bill from the same vendor, or a screenshot that looks like an approved one, is pre-filled the same way. Corrections at approval time win.
+  - Duplicate checks: the same screenshot or UPI reference twice is refused. Same vendor, amount and date, bills over 90 days old, and over-limit claims are flagged.
+  - Approved claims are added automatically to that month's payroll under *Reimbursement* (whole rupees) and are marked paid when the payroll is finalized. A claim can also be marked paid outside payroll.
+  - **Accountant sheet** (CSV, opens in Excel): claim no, date, employee, vendor, GSTIN, nature, expense ledger, purpose, amount and payment, with totals by ledger. **Receipts PDF**: every bill image with a summary page.
+  - Receipt images are stored in the database (`payroll_files`). They are **not** included in the JSON backup.
 
 Statutory rates and PT slabs change. Check them against current notifications. The TDS figure is a straight-line estimate, so review it before you deposit tax.
