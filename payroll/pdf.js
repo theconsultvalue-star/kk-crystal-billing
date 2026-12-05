@@ -1,0 +1,310 @@
+// PDF output: payslips, HR letters and Full & Final statements.
+const PDFDocument = require('pdfkit');
+const { FIXED_COMPONENTS, VARIABLE_EARNINGS } = require('./engine');
+
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const monthLabel = (m) => { const [y, mm] = m.split('-'); return `${MONTHS[Number(mm) - 1]} ${y}`; };
+const inr = (n) => Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const fmtDate = (iso) => { if (!iso) return '-'; const [y, m, d] = iso.split('-'); return `${d}-${m}-${y}`; };
+
+const ONES = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve', 'Thirteen', 'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen'];
+const TENS = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety'];
+function twoDigits(n) { return n < 20 ? ONES[n] : `${TENS[Math.floor(n / 10)]}${n % 10 ? ' ' + ONES[n % 10] : ''}`; }
+function threeDigits(n) {
+  const h = Math.floor(n / 100), rest = n % 100;
+  return [h ? `${ONES[h]} Hundred` : '', rest ? twoDigits(rest) : ''].filter(Boolean).join(' ');
+}
+function amountInWords(amount) {
+  let n = Math.round(Math.abs(amount));
+  if (n === 0) return 'Rupees Zero Only';
+  const parts = [];
+  const crore = Math.floor(n / 1e7); n %= 1e7;
+  const lakh = Math.floor(n / 1e5); n %= 1e5;
+  const thousand = Math.floor(n / 1e3); n %= 1e3;
+  if (crore) parts.push(`${threeDigits(crore)} Crore`);
+  if (lakh) parts.push(`${twoDigits(lakh)} Lakh`);
+  if (thousand) parts.push(`${twoDigits(thousand)} Thousand`);
+  if (n) parts.push(threeDigits(n));
+  return `Rupees ${parts.join(' ')} Only`;
+}
+
+function collect(doc) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    doc.on('data', (c) => chunks.push(c));
+    doc.on('end', () => resolve(Buffer.concat(chunks)));
+    doc.on('error', reject);
+    doc.end();
+  });
+}
+
+function companyHeader(doc, company, title) {
+  doc.font('Helvetica-Bold').fontSize(15).fillColor('#111').text(company.name || 'Company', { align: 'center' });
+  doc.font('Helvetica').fontSize(8.5).fillColor('#444');
+  if (company.address) doc.text(company.address, { align: 'center' });
+  const ids = [company.pfCode && `PF Code: ${company.pfCode}`, company.esiCode && `ESI Code: ${company.esiCode}`, company.pan && `PAN: ${company.pan}`, company.tan && `TAN: ${company.tan}`].filter(Boolean).join('   ');
+  if (ids) doc.text(ids, { align: 'center' });
+  if (title) {
+    doc.moveDown(0.5).font('Helvetica-Bold').fontSize(11).fillColor('#111').text(title, { align: 'center' });
+  }
+  doc.moveDown(0.6);
+  doc.moveTo(40, doc.y).lineTo(doc.page.width - 40, doc.y).strokeColor('#999').stroke();
+  doc.moveDown(0.6);
+}
+
+function drawPayslip(doc, company, run, row) {
+  const { emp, result: x } = row;
+  companyHeader(doc, company, `Payslip for ${monthLabel(run.month)}`);
+  const left = 40, width = doc.page.width - 80, colW = width / 2;
+
+  // Employee details grid
+  const details = [
+    ['Employee Code', emp.code], ['Name', emp.name],
+    ['Designation', emp.designation], ['Department', emp.department],
+    ['Date of Joining', fmtDate(emp.doj)], ['PAN', (emp.pan || '-').toUpperCase()],
+    ['UAN', emp.uan || '-'], ['ESI No.', emp.esiNumber || '-'],
+    ['Bank A/c', emp.bankAccount ? `${emp.bankName || ''} ${emp.bankAccount}` : '-'], ['Days Paid / Month', `${x.paidDays} / ${x.daysInMonth} (LOP ${x.lopDays})`]
+  ];
+  doc.fontSize(8.5);
+  let y = doc.y;
+  details.forEach(([k, v], i) => {
+    const cx = left + (i % 2) * colW;
+    if (i % 2 === 0 && i) y += 15;
+    doc.font('Helvetica').fillColor('#555').text(k, cx, y, { width: 95 });
+    doc.font('Helvetica-Bold').fillColor('#111').text(String(v || '-'), cx + 95, y, { width: colW - 100 });
+  });
+  y += 24;
+
+  // Earnings / deductions table
+  const earnings = [...FIXED_COMPONENTS, ...VARIABLE_EARNINGS].map((c) => [c.label, x.earnings[c.key]]).filter(([, v]) => v);
+  const ded = [
+    ['Provident Fund', x.deductions.pf], ['Voluntary PF', x.deductions.vpf], ['ESI', x.deductions.esi],
+    ['Professional Tax', x.deductions.pt], ['Labour Welfare Fund', x.deductions.lwf], ['Income Tax (TDS)', x.deductions.tds],
+    ['Loan / Advance', x.deductions.loan], ['Other Deductions', x.deductions.other]
+  ].filter(([, v]) => v);
+  const rowsN = Math.max(earnings.length, ded.length, 1);
+  const lh = 16;
+  doc.rect(left, y, width, lh).fill('#eef1f6');
+  doc.fillColor('#111').font('Helvetica-Bold');
+  doc.text('Earnings', left + 6, y + 4); doc.text('Amount (Rs)', left + colW - 90, y + 4, { width: 84, align: 'right' });
+  doc.text('Deductions', left + colW + 6, y + 4); doc.text('Amount (Rs)', left + width - 90, y + 4, { width: 84, align: 'right' });
+  y += lh;
+  doc.font('Helvetica');
+  for (let i = 0; i < rowsN; i++) {
+    const e = earnings[i], d = ded[i];
+    if (e) { doc.text(e[0], left + 6, y + 4); doc.text(inr(e[1]), left + colW - 90, y + 4, { width: 84, align: 'right' }); }
+    if (d) { doc.text(d[0], left + colW + 6, y + 4); doc.text(inr(d[1]), left + width - 90, y + 4, { width: 84, align: 'right' }); }
+    y += lh;
+  }
+  doc.rect(left, y, width, lh).fill('#eef1f6');
+  doc.fillColor('#111').font('Helvetica-Bold');
+  doc.text('Gross Earnings', left + 6, y + 4); doc.text(inr(x.gross), left + colW - 90, y + 4, { width: 84, align: 'right' });
+  doc.text('Total Deductions', left + colW + 6, y + 4); doc.text(inr(x.totalDeductions), left + width - 90, y + 4, { width: 84, align: 'right' });
+  const tableTop = y - lh * (rowsN + 1);
+  doc.rect(left, tableTop, width, lh * (rowsN + 2)).strokeColor('#bbb').stroke();
+  doc.moveTo(left + colW, tableTop).lineTo(left + colW, y + lh).stroke();
+  y += lh + 12;
+
+  doc.fontSize(11).text(`Net Pay: Rs ${inr(x.net)}`, left, y);
+  doc.font('Helvetica').fontSize(8.5).fillColor('#444').text(amountInWords(x.net), left, y + 15);
+  y += 36;
+
+  const er = [
+    x.pf.applicable && `Employer PF: EPS Rs ${inr(x.pf.eps)}, EPF Rs ${inr(x.pf.employerEpf)}, EDLI Rs ${inr(x.pf.edli)}`,
+    x.esi.applicable && `Employer ESI: Rs ${inr(x.esi.employer)}`,
+    x.lwf.employer && `Employer LWF: Rs ${inr(x.lwf.employer)}`
+  ].filter(Boolean);
+  if (er.length) { doc.fontSize(8).fillColor('#555').text(`Employer contributions (not deducted from pay) — ${er.join(' | ')}`, left, y, { width }); y = doc.y + 6; }
+  doc.fontSize(7.5).fillColor('#888').text('This is a computer-generated payslip and does not require a signature.', left, y + 10, { width, align: 'center' });
+}
+
+async function payslipsPdf(company, run, rows) {
+  const doc = new PDFDocument({ size: 'A4', margin: 40 });
+  rows.forEach((row, i) => { if (i) doc.addPage(); drawPayslip(doc, company, run, row); });
+  if (!rows.length) doc.text('No employees in this run.');
+  return collect(doc);
+}
+
+// ---- Letters ----
+const DEFAULT_TEMPLATES = {
+  offer: {
+    title: 'Offer Letter',
+    body: `Date: {{today}}
+
+To,
+{{name}}
+{{address}}
+
+Subject: Offer of Employment
+
+Dear {{name}},
+
+We are pleased to offer you the position of {{designation}} in the {{department}} department at {{companyName}}. Your expected date of joining is {{doj}}.
+
+Your annual Cost to Company (CTC) will be Rs {{ctcAnnual}} ({{ctcWords}}), with a monthly gross salary of Rs {{monthlyGross}}. The detailed salary structure is annexed to this letter.
+
+This offer is subject to verification of your documents and background. Please sign and return a copy of this letter as a token of your acceptance.
+
+We look forward to welcoming you to the team.
+
+For {{companyName}}
+
+
+{{signatory}}
+{{signatoryTitle}}`
+  },
+  appointment: {
+    title: 'Appointment Letter',
+    body: `Date: {{today}}
+
+To,
+{{name}} (Employee Code: {{code}})
+
+Subject: Letter of Appointment
+
+Dear {{name}},
+
+With reference to your application and subsequent interview, you are appointed as {{designation}} in the {{department}} department of {{companyName}} with effect from {{doj}}, on the following terms:
+
+1. Remuneration: Your monthly gross salary will be Rs {{monthlyGross}} (annual CTC Rs {{ctcAnnual}}), subject to statutory deductions.
+2. Probation: You will be on probation for six months, which may be extended at the discretion of the management.
+3. Statutory benefits: You will be covered under the Employees' Provident Fund and, where eligible, the Employees' State Insurance scheme, as per law.
+4. Notice period: Either party may terminate this employment by giving the notice period applicable under company policy, or salary in lieu thereof.
+5. You will be governed by the service rules and policies of the company as amended from time to time.
+
+Please sign the duplicate copy of this letter in token of acceptance.
+
+For {{companyName}}
+
+
+{{signatory}}
+{{signatoryTitle}}`
+  },
+  salary_certificate: {
+    title: 'Salary Certificate',
+    body: `Date: {{today}}
+
+TO WHOMSOEVER IT MAY CONCERN
+
+This is to certify that {{name}} (Employee Code: {{code}}) is employed with {{companyName}} as {{designation}} since {{doj}}.
+
+The current monthly gross salary is Rs {{monthlyGross}} and the annual Cost to Company is Rs {{ctcAnnual}}.
+
+This certificate is issued on the request of the employee for whatever purpose it may serve.
+
+For {{companyName}}
+
+
+{{signatory}}
+{{signatoryTitle}}`
+  },
+  experience: {
+    title: 'Experience Certificate',
+    body: `Date: {{today}}
+
+TO WHOMSOEVER IT MAY CONCERN
+
+This is to certify that {{name}} (Employee Code: {{code}}) was employed with {{companyName}} from {{doj}} to {{exitDate}}. At the time of leaving, the designation held was {{designation}} in the {{department}} department.
+
+During this tenure we found the work and conduct to be good. We wish {{name}} every success in future endeavours.
+
+For {{companyName}}
+
+
+{{signatory}}
+{{signatoryTitle}}`
+  },
+  relieving: {
+    title: 'Relieving Letter',
+    body: `Date: {{today}}
+
+To,
+{{name}} (Employee Code: {{code}})
+
+Subject: Relieving Letter
+
+Dear {{name}},
+
+This is with reference to your resignation. We confirm that you have been relieved from the services of {{companyName}} with effect from the close of working hours on {{exitDate}}.
+
+Your full and final settlement will be processed as per company policy. We thank you for your contributions and wish you the very best.
+
+For {{companyName}}
+
+
+{{signatory}}
+{{signatoryTitle}}`
+  }
+};
+
+function letterVars(company, emp) {
+  const monthlyGross = FIXED_COMPONENTS.reduce((s, c) => s + Number((emp.salary || {})[c.key] || 0), 0);
+  const ctcAnnual = Number(emp.ctcAnnual) || monthlyGross * 12;
+  const today = new Date().toISOString().slice(0, 10);
+  return {
+    today: fmtDate(today), name: emp.name || '', code: emp.code || '', designation: emp.designation || '',
+    department: emp.department || '', doj: fmtDate(emp.doj), exitDate: fmtDate(emp.exitDate), address: emp.address || '',
+    monthlyGross: inr(monthlyGross), ctcAnnual: inr(ctcAnnual), ctcWords: amountInWords(ctcAnnual),
+    companyName: company.name || '', companyAddress: company.address || '',
+    signatory: company.signatory || 'Authorised Signatory', signatoryTitle: company.signatoryTitle || 'Human Resources'
+  };
+}
+
+function fillTemplate(text, vars) {
+  return String(text).replace(/\{\{\s*(\w+)\s*\}\}/g, (m, k) => (k in vars ? vars[k] : m));
+}
+
+async function letterPdf(company, emp, type) {
+  const tpl = (company.letterTemplates && company.letterTemplates[type]) || DEFAULT_TEMPLATES[type];
+  if (!tpl) throw new Error('Unknown letter type');
+  const doc = new PDFDocument({ size: 'A4', margin: 56 });
+  companyHeader(doc, company, tpl.title);
+  doc.font('Helvetica').fontSize(10.5).fillColor('#111').text(fillTemplate(tpl.body, letterVars(company, emp)), { align: 'left', lineGap: 3 });
+  if (type === 'offer' || type === 'appointment') {
+    doc.addPage();
+    companyHeader(doc, company, 'Annexure — Salary Structure');
+    doc.fontSize(10);
+    let total = 0;
+    FIXED_COMPONENTS.forEach((c) => {
+      const v = Number((emp.salary || {})[c.key] || 0);
+      if (!v) return;
+      total += v;
+      const y = doc.y;
+      doc.text(c.label, 80, y); doc.text(inr(v), 260, y, { width: 100, align: 'right' }); doc.text(inr(v * 12), 380, y, { width: 100, align: 'right' });
+      doc.moveDown(0.4);
+    });
+    const y = doc.y + 4;
+    doc.font('Helvetica-Bold').text('Monthly / Annual Gross', 80, y); doc.text(inr(total), 260, y, { width: 100, align: 'right' }); doc.text(inr(total * 12), 380, y, { width: 100, align: 'right' });
+    doc.moveDown(1).font('Helvetica').fontSize(8.5).fillColor('#555').text('Statutory deductions (PF, ESI, Professional Tax, TDS) apply as per law. Employer PF/ESI contributions are over and above gross where applicable.', 80);
+  }
+  return collect(doc);
+}
+
+async function fnfPdf(company, emp, f, lastWorkingDay) {
+  const doc = new PDFDocument({ size: 'A4', margin: 56 });
+  companyHeader(doc, company, 'Full & Final Settlement Statement');
+  doc.font('Helvetica').fontSize(10).fillColor('#111');
+  doc.text(`Employee: ${emp.name} (${emp.code})    Designation: ${emp.designation || '-'}`);
+  doc.text(`Date of Joining: ${fmtDate(emp.doj)}    Last Working Day: ${fmtDate(lastWorkingDay)}    Service: ${f.serviceYears} yrs (${f.serviceDays} days)`);
+  doc.moveDown();
+  const line = (k, v, bold) => { const y = doc.y; doc.font(bold ? 'Helvetica-Bold' : 'Helvetica').text(k, 70, y); doc.text(inr(v), 360, y, { width: 120, align: 'right' }); doc.moveDown(0.4); };
+  doc.font('Helvetica-Bold').text('Payable', 56); doc.moveDown(0.3);
+  line(`Gratuity (${f.gratuityEligible ? `${f.gratuityYears} yrs x 15/26 x last Basic+DA` : 'not eligible — under 5 years'})`, f.gratuity);
+  line('Leave encashment', f.leaveEncashment);
+  line('Other payable (salary for the month, bonus, etc.)', f.otherPayable);
+  line('Total payable', f.payable, true);
+  doc.moveDown(0.5).font('Helvetica-Bold').text('Recoverable', 56); doc.moveDown(0.3);
+  line('Notice period shortfall', f.noticeRecovery);
+  line('Loan / advance outstanding', f.loanOutstanding);
+  line('Other recoveries', f.otherRecoverable);
+  line('Total recoverable', f.recoverable, true);
+  doc.moveDown(0.5);
+  line(f.netSettlement >= 0 ? 'Net amount payable to employee' : 'Net amount recoverable from employee', Math.abs(f.netSettlement), true);
+  doc.font('Helvetica').fontSize(9).fillColor('#444').text(amountInWords(Math.abs(f.netSettlement)), 70);
+  doc.moveDown(3).fillColor('#111').fontSize(10);
+  const y = doc.y;
+  doc.text('Employee signature', 70, y); doc.text(`For ${company.name || ''}`, 340, y);
+  return collect(doc);
+}
+
+module.exports = { payslipsPdf, letterPdf, fnfPdf, DEFAULT_TEMPLATES, amountInWords, monthLabel };

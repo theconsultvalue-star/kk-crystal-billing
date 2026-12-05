@@ -1,0 +1,835 @@
+/* Payroll & HR — single-page front end (no build step). */
+'use strict';
+
+const state = { companies: [], companyId: localStorage.getItem('payroll.company') || null, meta: null, employees: [] };
+const $main = document.getElementById('main');
+
+// ------------------------------------------------------------------ helpers
+function h(tag, attrs, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
+    else if (k === 'class') el.className = v;
+    else if (k === 'value') el.value = v;
+    else if (k === 'checked') el.checked = !!v;
+    else if (k === 'html') el.innerHTML = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  const add = (c) => {
+    if (c === null || c === undefined || c === false) return;
+    if (Array.isArray(c)) c.forEach(add);
+    else el.appendChild(c instanceof Node ? c : document.createTextNode(String(c)));
+  };
+  children.forEach(add);
+  return el;
+}
+
+async function api(method, url, body) {
+  const res = await fetch(url, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+  const data = res.headers.get('content-type')?.includes('json') ? await res.json() : await res.text();
+  if (!res.ok) throw new Error((data && data.error) || `Request failed (${res.status})`);
+  return data;
+}
+const capi = (method, path, body) => api(method, `/api/c/${state.companyId}${path}`, body);
+const curl = (path) => `/api/c/${state.companyId}${path}`;
+
+let toastTimer;
+function toast(msg, isError) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.className = `show${isError ? ' error' : ''}`;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.className = ''; }, isError ? 5000 : 2500);
+}
+const fail = (err) => toast(err.message || String(err), true);
+
+const inr = (n) => '₹' + Math.round(Number(n) || 0).toLocaleString('en-IN');
+const num = (n) => Math.round(Number(n) || 0).toLocaleString('en-IN');
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const monthLabel = (m) => (m ? `${MONTHS[Number(m.slice(5, 7)) - 1]} ${m.slice(0, 4)}` : '');
+const dmy = (iso) => (iso ? iso.split('-').reverse().join('-') : '');
+const todayIso = () => new Date().toISOString().slice(0, 10);
+const company = () => state.companies.find((c) => c.id === state.companyId);
+const empName = (id) => { const e = state.employees.find((x) => x.id === id); return e ? `${e.name} (${e.code})` : '—'; };
+const STATUS_PILL = { draft: 'amber', finalized: 'green', pending: 'amber', approved: 'green', rejected: 'red', cancelled: '', open: 'blue', in_progress: 'amber', resolved: 'green', closed: '' };
+const pill = (s, label) => h('span', { class: `pill ${STATUS_PILL[s] || ''}` }, label || String(s).replace('_', ' '));
+
+function getPath(obj, path) { return path.split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj); }
+function setPath(obj, path, v) {
+  const keys = path.split('.');
+  let o = obj;
+  keys.slice(0, -1).forEach((k) => { o[k] = o[k] || {}; o = o[k]; });
+  o[keys[keys.length - 1]] = v;
+}
+
+/** Build form fields from specs; returns { node, read() }. */
+function form(specs, values = {}) {
+  const inputs = [];
+  const field = (s) => {
+    const v = getPath(values, s.key);
+    const id = `f-${s.key.replace(/\./g, '-')}-${Math.random().toString(36).slice(2, 7)}`;
+    let input;
+    if (s.type === 'select') {
+      input = h('select', { id }, s.options.map((o) => h('option', { value: o.value }, o.label)));
+      input.value = v ?? s.default ?? s.options[0]?.value ?? '';
+    } else if (s.type === 'checkbox') {
+      input = h('input', { id, type: 'checkbox', checked: v ?? s.default ?? false });
+    } else if (s.type === 'textarea') {
+      input = h('textarea', { id, rows: s.rows || 3, placeholder: s.placeholder || '' }, v ?? '');
+    } else {
+      input = h('input', { id, type: s.type || 'text', value: v ?? s.default ?? '', placeholder: s.placeholder || '', step: s.type === 'number' ? (s.step || 'any') : null, min: s.min ?? null });
+    }
+    if (s.onInput) input.addEventListener('input', s.onInput);
+    inputs.push({ s, input });
+    if (s.type === 'checkbox') return h('div', { class: 'field check' }, input, h('label', { for: id }, s.label), s.help && h('span', { class: 'help' }, s.help));
+    return h('div', { class: `field${s.wide ? ' wide' : ''}` }, h('label', { for: id }, s.label + (s.required ? ' *' : '')), input, s.help && h('span', { class: 'help' }, s.help));
+  };
+  const node = h('div', { class: 'form-grid' }, specs.map(field));
+  return {
+    node,
+    inputs,
+    read() {
+      const out = {};
+      for (const { s, input } of inputs) {
+        let v = s.type === 'checkbox' ? input.checked : input.value;
+        if (s.type === 'number') v = v === '' ? (s.blankAs ?? 0) : Number(v);
+        setPath(out, s.key, v);
+      }
+      return out;
+    }
+  };
+}
+
+function modal({ title, body, actions = [], left = [], narrow }) {
+  const root = document.getElementById('modal-root');
+  const close = () => { backdrop.remove(); document.removeEventListener('keydown', esc); };
+  const esc = (e) => { if (e.key === 'Escape') close(); };
+  const btn = (a) => h('button', { class: a.cls || '', onclick: async (e) => {
+    const b = e.currentTarget; b.disabled = true;
+    try { if ((await a.onClick(close)) !== false && a.close !== false) close(); } catch (err) { fail(err); } finally { b.disabled = false; }
+  } }, a.label);
+  const backdrop = h('div', { class: 'modal-backdrop', onmousedown: (e) => { if (e.target === backdrop) close(); } },
+    h('div', { class: `modal${narrow ? ' narrow' : ''}` },
+      h('div', { class: 'modal-head' }, h('h2', {}, title), h('button', { class: 'x', onclick: close, 'aria-label': 'Close' }, '×')),
+      h('div', { class: 'modal-body' }, body),
+      (actions.length || left.length) && h('div', { class: 'modal-foot' }, left.map(btn), h('div', { class: 'right' }, h('button', { onclick: close }, 'Cancel'), actions.map(btn)))));
+  root.appendChild(backdrop);
+  document.addEventListener('keydown', esc);
+  const first = backdrop.querySelector('input, select, textarea');
+  if (first) first.focus();
+  return close;
+}
+
+function confirmBox(message, onYes, label = 'Delete') {
+  modal({ title: 'Please confirm', narrow: true, body: h('p', {}, message), actions: [{ label, cls: 'btn-danger', onClick: onYes }] });
+}
+
+function table(cols, rows, { onRow, empty = 'Nothing here yet.', foot } = {}) {
+  if (!rows.length) return h('div', { class: 'empty' }, empty);
+  return h('div', { class: 'table-wrap' }, h('table', {},
+    h('thead', {}, h('tr', {}, cols.map((c) => h('th', { class: c.num ? 'num' : '' }, c.label)))),
+    h('tbody', {}, rows.map((r) => h('tr', { class: onRow ? 'click' : '', onclick: onRow ? () => onRow(r) : null },
+      cols.map((c) => h('td', { class: c.num ? 'num' : '' }, c.render ? c.render(r) : (c.num ? num(r[c.key]) : r[c.key] ?? '')))))),
+    foot && h('tfoot', {}, h('tr', {}, cols.map((c) => h('td', { class: c.num ? 'num' : '' }, foot[c.key] ?? ''))))));
+}
+
+const pageHead = (title, sub, ...tools) => h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, title), sub && h('div', { class: 'sub' }, sub)), h('div', { class: 'toolbar' }, tools));
+const empOptions = (list = state.employees, blank) => [...(blank ? [{ value: '', label: blank }] : []), ...list.map((e) => ({ value: e.id, label: `${e.name} (${e.code})${e.exitDate ? ' — exited' : ''}` }))];
+const isActive = (e) => !e.exitDate || e.exitDate >= todayIso();
+const monthlyGross = (e) => state.meta.fixedComponents.reduce((s, c) => s + (Number((e.salary || {})[c.key]) || 0), 0);
+
+// ------------------------------------------------------------------ routing
+const PAGES = {};
+async function loadCompanies() {
+  state.companies = await api('GET', '/api/companies');
+  if (!state.companies.some((c) => c.id === state.companyId)) state.companyId = state.companies[0]?.id || null;
+  const sel = document.getElementById('company-select');
+  sel.innerHTML = '';
+  state.companies.forEach((c) => sel.appendChild(h('option', { value: c.id }, c.name)));
+  sel.value = state.companyId || '';
+  if (state.companyId) localStorage.setItem('payroll.company', state.companyId);
+}
+async function loadEmployees() {
+  state.employees = state.companyId ? await capi('GET', '/employees') : [];
+  state.employees.sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }));
+}
+
+async function render() {
+  const [page, arg] = (location.hash.replace(/^#\/?/, '') || 'dashboard').split('/');
+  document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.page === page));
+  if (!state.companyId) { $main.replaceChildren(welcome()); return; }
+  $main.replaceChildren(h('div', { class: 'empty' }, 'Loading…'));
+  try {
+    await loadEmployees();
+    const node = await (PAGES[page] || PAGES.dashboard)(arg);
+    $main.replaceChildren(node);
+  } catch (err) {
+    $main.replaceChildren(h('div', { class: 'notice' }, err.message));
+  }
+}
+const go = (hash) => { if (location.hash === hash) render(); else location.hash = hash; };
+
+document.querySelectorAll('#nav a').forEach((a) => a.addEventListener('click', () => go(`#/${a.dataset.page}`)));
+document.getElementById('company-select').addEventListener('change', (e) => {
+  state.companyId = e.target.value;
+  localStorage.setItem('payroll.company', state.companyId);
+  render();
+});
+window.addEventListener('hashchange', render);
+
+// ------------------------------------------------------------------ companies
+const companySpecs = () => [
+  { key: 'name', label: 'Company / trade name', required: true },
+  { key: 'legalName', label: 'Legal name' },
+  { key: 'address', label: 'Registered address', type: 'textarea', wide: true, rows: 2 },
+  { key: 'state', label: 'State' },
+  { key: 'pan', label: 'PAN' },
+  { key: 'tan', label: 'TAN', help: 'Needed for TDS returns (24Q)' },
+  { key: 'gstin', label: 'GSTIN' },
+  { key: 'cin', label: 'CIN / LLPIN' }
+];
+
+function welcome() {
+  const f = form(companySpecs().slice(0, 4));
+  return h('div', { class: 'welcome' },
+    h('h1', {}, 'Welcome — add your first company'),
+    h('p', { class: 'muted' }, 'You can manage any number of companies. Each has its own employees, payroll, PF/ESI registrations and HR desk.'),
+    h('div', { class: 'card', style: 'text-align:left' }, f.node,
+      h('div', { style: 'margin-top:14px' }, h('button', { class: 'btn-primary', onclick: async () => {
+        try { const c = await api('POST', '/api/companies', f.read()); state.companyId = c.id; await loadCompanies(); go('#/company'); } catch (e) { fail(e); }
+      } }, 'Create company'))));
+}
+
+function newCompanyModal() {
+  const f = form(companySpecs());
+  modal({ title: 'Add company', body: f.node, actions: [{ label: 'Create', cls: 'btn-primary', onClick: async () => {
+    const c = await api('POST', '/api/companies', f.read());
+    state.companyId = c.id; await loadCompanies(); toast('Company created — now fill in its statutory settings.'); go('#/company');
+  } }] });
+}
+
+PAGES.companies = async () => {
+  await loadCompanies();
+  return h('div', {}, pageHead('All Companies', `${state.companies.length} compan${state.companies.length === 1 ? 'y' : 'ies'}`, h('button', { class: 'btn-primary', onclick: newCompanyModal }, '+ Add company')),
+    h('div', { class: 'card' }, table([
+      { label: 'Company', render: (c) => h('strong', {}, c.name) },
+      { label: 'State', key: 'state' },
+      { label: 'PF Code', key: 'pfCode' },
+      { label: 'ESI Code', key: 'esiCode' },
+      { label: 'Active employees', key: 'employeeCount', num: true },
+      { label: '', render: (c) => c.id === state.companyId ? pill('finalized', 'current') : h('button', { class: 'btn-sm', onclick: (e) => { e.stopPropagation(); state.companyId = c.id; localStorage.setItem('payroll.company', c.id); document.getElementById('company-select').value = c.id; go('#/dashboard'); } }, 'Switch') }
+    ], state.companies)));
+};
+
+PAGES.company = async () => {
+  const c = company();
+  const ptOpts = state.meta.ptStates.map((s) => ({ value: s.code, label: s.label }));
+  const general = form(companySpecs(), c);
+  const statutory = form([
+    { key: 'pfCode', label: 'PF establishment code', placeholder: 'e.g. MHBAN0012345000' },
+    { key: 'esiCode', label: 'ESI employer code (17 digits)' },
+    { key: 'ptRegNo', label: 'PT registration no.' },
+    { key: 'lwfRegNo', label: 'LWF registration no.' },
+    { key: 'payDaysBasis', label: 'Salary proration basis', type: 'select', options: [{ value: 'calendar', label: 'Calendar days in month' }, { value: 'fixed30', label: 'Fixed 30 days' }, { value: 'fixed26', label: 'Fixed 26 days' }] },
+    { key: 'pfRestrictToCeiling', label: 'Restrict PF to ₹15,000 wage ceiling', type: 'checkbox', help: 'Can be overridden per employee (PF on actual wages).' },
+    { key: 'pfEmployerOnCeiling', label: 'Employer share on ceiling only', type: 'checkbox', help: 'When an employee contributes on actual wages, cap the employer 12% at ₹15,000.' },
+    { key: 'pfIncludeAllowances', label: 'Include allowances (except HRA) in PF wages', type: 'checkbox', help: 'Per SC ruling (2019) for universally paid allowances.' },
+    { key: 'labourCodeWageRule', label: 'Apply Labour Code 50% wage rule', type: 'checkbox', help: 'If Basic+DA is under 50% of pay, the shortfall is added to PF wages. Check with your consultant.' },
+    { key: 'ptState', label: 'Professional Tax state', type: 'select', options: ptOpts },
+    { key: 'ptCustomSlabs', label: 'Custom PT slabs', placeholder: '10000:0, 15000:150, *:200', help: 'Used when state is "Custom". Monthly gross up to : PT amount.' },
+    { key: 'lwfEmployee', label: 'LWF — employee (₹)', type: 'number' },
+    { key: 'lwfEmployer', label: 'LWF — employer (₹)', type: 'number' },
+    { key: 'lwfMonths', label: 'LWF deduction months', placeholder: '6,12', help: 'Month numbers, e.g. 6,12 for June & December.' },
+    { key: 'signatory', label: 'Signatory name (letters)' },
+    { key: 'signatoryTitle', label: 'Signatory title' }
+  ], c);
+
+  const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const offs = DAYS.map((d, i) => h('label', { style: 'margin-right:12px;color:var(--text)' }, h('input', { type: 'checkbox', 'data-dow': i, checked: (c.weeklyOffs || [0]).includes(i) }), ' ', d));
+  const offsNode = h('div', {}, offs);
+
+  let leaveTypes = JSON.parse(JSON.stringify(c.leaveTypes || []));
+  const ltWrap = h('div');
+  const drawLt = () => ltWrap.replaceChildren(h('table', {},
+    h('thead', {}, h('tr', {}, ['Code', 'Name', 'Annual quota (days)', 'Paid?', ''].map((x) => h('th', {}, x)))),
+    h('tbody', {}, leaveTypes.map((t, i) => h('tr', {},
+      h('td', {}, h('input', { value: t.code, style: 'width:70px', oninput: (e) => { t.code = e.target.value; } })),
+      h('td', {}, h('input', { value: t.name, oninput: (e) => { t.name = e.target.value; } })),
+      h('td', {}, h('input', { type: 'number', value: t.quota, style: 'width:90px', oninput: (e) => { t.quota = Number(e.target.value); } })),
+      h('td', {}, h('input', { type: 'checkbox', checked: t.paid, onchange: (e) => { t.paid = e.target.checked; } })),
+      h('td', {}, h('button', { class: 'btn-sm btn-danger', onclick: () => { leaveTypes.splice(i, 1); drawLt(); } }, 'Remove')))))),
+  h('button', { class: 'btn-sm', style: 'margin-top:8px', onclick: () => { leaveTypes.push({ code: '', name: '', quota: 0, paid: true }); drawLt(); } }, '+ Leave type'));
+  drawLt();
+
+  const save = async () => {
+    try {
+      const body = { ...general.read(), ...statutory.read(), leaveTypes, weeklyOffs: offs.map((l) => l.querySelector('input')).filter((i) => i.checked).map((i) => Number(i.dataset.dow)) };
+      await api('PUT', `/api/companies/${c.id}`, body);
+      await loadCompanies(); toast('Company settings saved.');
+    } catch (e) { fail(e); }
+  };
+
+  return h('div', {}, pageHead('Company Settings', c.name, h('button', { class: 'btn-primary', onclick: save }, 'Save settings')),
+    h('div', { class: 'card' }, h('h2', {}, 'Company details'), general.node),
+    h('div', { class: 'card' }, h('h2', {}, 'Statutory & payroll settings'), statutory.node),
+    h('div', { class: 'card' }, h('h2', {}, 'Weekly offs'), h('p', { class: 'help' }, 'Weekly offs and holidays are skipped when counting leave days.'), offsNode),
+    h('div', { class: 'card' }, h('h2', {}, 'Leave policy'), h('p', { class: 'help' }, 'Unpaid leave types (Paid unchecked) are deducted as Loss of Pay in payroll automatically.'), ltWrap),
+    h('div', { class: 'card' }, h('h2', {}, 'Danger zone'),
+      h('button', { class: 'btn-danger', onclick: () => confirmBox(`Delete ${c.name} and ALL its employees, payroll runs and HR records? This cannot be undone.`, async () => {
+        await api('DELETE', `/api/companies/${c.id}`); state.companyId = null; await loadCompanies(); toast('Company deleted.'); go('#/dashboard');
+      }) }, 'Delete this company')));
+};
+
+// ------------------------------------------------------------------ dashboard
+PAGES.dashboard = async () => {
+  const d = await capi('GET', '/dashboard');
+  const c = company();
+  const tile = (k, v) => h('div', { class: 'tile' }, h('div', { class: 'k' }, k), h('div', { class: 'v' }, v));
+  const lr = d.lastRun;
+  const missing = [!c.pfCode && 'PF establishment code', !c.esiCode && 'ESI employer code', !c.tan && 'TAN', c.ptState === 'NONE' && 'Professional Tax state (if applicable)'].filter(Boolean);
+  return h('div', {},
+    pageHead('Dashboard', c.name,
+      d.draftRun ? h('button', { onclick: () => go(`#/payroll/${d.draftRun.id}`) }, `Continue ${monthLabel(d.draftRun.month)} payroll`) : h('button', { class: 'btn-primary', onclick: () => go('#/payroll') }, 'Run payroll')),
+    missing.length ? h('div', { class: 'notice' }, `Complete company setup: ${missing.join(', ')}. `, h('a', { href: '#/company' }, 'Open settings')) : null,
+    h('div', { class: 'tiles' },
+      tile('Active employees', d.counts.employees), tile('PF members', d.counts.pfMembers), tile('ESI members', d.counts.esiMembers),
+      tile('Monthly gross (fixed)', inr(d.counts.monthlyCtc)), tile('Pending leave', d.counts.pendingLeaves), tile('Open tickets', d.counts.openTickets)),
+    h('div', { class: 'grid two' },
+      h('div', { class: 'card' }, h('h2', {}, lr ? `Last payroll — ${monthLabel(lr.month)}` : 'Last payroll'),
+        lr ? h('div', { class: 'kv' },
+          h('div', {}, 'Employees'), h('div', {}, lr.totals.employees),
+          h('div', {}, 'Gross'), h('div', {}, inr(lr.totals.gross)),
+          h('div', {}, 'Deductions'), h('div', {}, inr(lr.totals.deductions)),
+          h('div', {}, 'Net pay'), h('div', {}, inr(lr.totals.net)),
+          h('div', {}, 'PF challan'), h('div', {}, inr(lr.challan.total)),
+          h('div', {}, 'ESI challan'), h('div', {}, inr(lr.esiSummary.total)),
+          h('div', { class: 'total' }, 'Cost to company'), h('div', { class: 'total' }, inr(lr.totals.employerCost))) : h('div', { class: 'empty' }, 'No finalized payroll yet.')),
+      h('div', { class: 'card' }, h('h2', {}, 'Compliance calendar (this month)'),
+        h('ul', { class: 'plain' }, d.dueDates.map((x) => h('li', {}, h('span', {}, x.what), h('strong', {}, dmy(x.due)))))),
+      h('div', { class: 'card' }, h('h2', {}, 'Announcements'),
+        d.announcements.length ? h('ul', { class: 'plain' }, d.announcements.map((a) => h('li', {}, h('span', {}, a.pinned ? '📌 ' : '', a.title), h('span', { class: 'muted' }, dmy((a.createdAt || '').slice(0, 10)))))) : h('div', { class: 'empty' }, 'None.')),
+      h('div', { class: 'card' }, h('h2', {}, 'Upcoming holidays & celebrations'),
+        h('ul', { class: 'plain' },
+          d.upcomingHolidays.map((x) => h('li', {}, h('span', {}, x.name), h('span', { class: 'muted' }, dmy(x.date)))),
+          d.birthdays.map((b) => h('li', {}, h('span', {}, `🎂 ${b.name}`), h('span', { class: 'muted' }, b.date.split('-').reverse().join('-')))),
+          d.anniversaries.map((a) => h('li', {}, h('span', {}, `🎉 ${a.name}`), h('span', { class: 'muted' }, `${a.years} yr${a.years > 1 ? 's' : ''}`)))),
+        !d.upcomingHolidays.length && !d.birthdays.length && !d.anniversaries.length ? h('div', { class: 'empty' }, 'Nothing coming up.') : null)));
+};
+
+// ------------------------------------------------------------------ employees
+function employeeModal(emp) {
+  const c = company();
+  const isNew = !emp;
+  emp = emp || { pfApplicable: true, esiApplicable: true, ptApplicable: true, lwfApplicable: true, epsEligible: true, taxRegime: 'new', gender: 'M', salary: {}, leaveOpening: {} };
+  const totalEl = h('strong', {});
+  const updateTotal = () => {
+    const vals = salary.read().salary || {};
+    totalEl.textContent = inr(Object.values(vals).reduce((s, v) => s + (Number(v) || 0), 0));
+  };
+  const ptOpts = [{ value: '', label: `Company default (${(state.meta.ptStates.find((s) => s.code === c.ptState) || {}).label || 'None'})` }, ...state.meta.ptStates.map((s) => ({ value: s.code, label: s.label }))];
+  const personal = form([
+    { key: 'code', label: 'Employee code', required: true },
+    { key: 'name', label: 'Full name', required: true },
+    { key: 'gender', label: 'Gender', type: 'select', options: [{ value: 'M', label: 'Male' }, { value: 'F', label: 'Female' }, { value: 'O', label: 'Other' }] },
+    { key: 'dob', label: 'Date of birth', type: 'date' },
+    { key: 'fatherName', label: "Father's / spouse's name" },
+    { key: 'phone', label: 'Mobile' },
+    { key: 'email', label: 'Email', type: 'email' },
+    { key: 'aadhaar', label: 'Aadhaar' },
+    { key: 'pan', label: 'PAN' },
+    { key: 'address', label: 'Address', type: 'textarea', wide: true, rows: 2 }
+  ], emp);
+  const job = form([
+    { key: 'designation', label: 'Designation' },
+    { key: 'department', label: 'Department' },
+    { key: 'location', label: 'Work location' },
+    { key: 'manager', label: 'Reporting manager' },
+    { key: 'doj', label: 'Date of joining', type: 'date', required: true },
+    { key: 'exitDate', label: 'Exit / last working date', type: 'date' },
+    { key: 'exitReason', label: 'Exit reason', type: 'select', options: ['', 'Resignation', 'Termination', 'Retirement', 'Death', 'Absconding', 'Contract end'].map((x) => ({ value: x, label: x || '—' })) },
+    { key: 'ctcAnnual', label: 'Annual CTC (₹)', type: 'number', help: 'Optional. Letters default to gross × 12.' }
+  ], emp);
+  const statutory = form([
+    { key: 'pfApplicable', label: 'PF applicable', type: 'checkbox' },
+    { key: 'uan', label: 'UAN (12 digits)' },
+    { key: 'pfNumber', label: 'PF member ID' },
+    { key: 'pfOnActual', label: 'PF on actual wages (above ceiling)', type: 'checkbox' },
+    { key: 'epsEligible', label: 'EPS (pension) member', type: 'checkbox', help: 'Untick for excluded members. EPS stops automatically at 58.' },
+    { key: 'vpfPercent', label: 'Voluntary PF %', type: 'number' },
+    { key: 'esiApplicable', label: 'ESI applicable', type: 'checkbox', help: 'Covered while gross ≤ ₹21,000' },
+    { key: 'esiNumber', label: 'ESI IP number (10 digits)' },
+    { key: 'esiContinueCover', label: 'Keep ESI till contribution period ends', type: 'checkbox', help: 'Tick when pay crosses ₹21,000 mid-period (Apr–Sep / Oct–Mar).' },
+    { key: 'disabled', label: 'Person with disability', type: 'checkbox', help: 'ESI ceiling ₹25,000' },
+    { key: 'ptApplicable', label: 'Professional Tax applicable', type: 'checkbox' },
+    { key: 'ptState', label: 'PT state', type: 'select', options: ptOpts },
+    { key: 'lwfApplicable', label: 'LWF applicable', type: 'checkbox' },
+    { key: 'taxRegime', label: 'Income-tax regime', type: 'select', options: [{ value: 'new', label: 'New regime (115BAC)' }, { value: 'old', label: 'Old regime' }] },
+    { key: 'taxDeductions', label: 'Old-regime deductions / yr (₹)', type: 'number', help: '80C, 80D, HRA exemption etc. — used for the TDS estimate' }
+  ], emp);
+  const bank = form([
+    { key: 'bankName', label: 'Bank name' },
+    { key: 'bankAccount', label: 'Account number' },
+    { key: 'bankIfsc', label: 'IFSC' }
+  ], emp);
+  const salary = form(state.meta.fixedComponents.map((x) => ({ key: `salary.${x.key}`, label: `${x.label} (monthly)`, type: 'number', onInput: updateTotal })), emp);
+  const leaveOpening = form((c.leaveTypes || []).filter((t) => t.paid).map((t) => ({ key: `leaveOpening.${t.code}`, label: `${t.name} opening balance`, type: 'number' })), emp);
+  updateTotal();
+
+  const body = h('div', {},
+    h('fieldset', {}, h('legend', {}, 'Personal'), personal.node),
+    h('fieldset', {}, h('legend', {}, 'Employment'), job.node),
+    h('fieldset', {}, h('legend', {}, 'Salary structure'), salary.node, h('p', {}, 'Monthly gross: ', totalEl)),
+    h('fieldset', {}, h('legend', {}, 'Statutory (PF / ESI / PT / Tax)'), statutory.node),
+    h('fieldset', {}, h('legend', {}, 'Bank'), bank.node),
+    h('fieldset', {}, h('legend', {}, 'Leave opening balances (carried forward)'), leaveOpening.node));
+
+  const read = () => ({ ...personal.read(), ...job.read(), ...statutory.read(), ...bank.read(), ...salary.read(), ...leaveOpening.read() });
+  modal({
+    title: isNew ? 'Add employee' : `${emp.name} (${emp.code})`,
+    body,
+    left: isNew ? [] : [{ label: 'Delete', cls: 'btn-danger', onClick: () => confirmBox(`Delete ${emp.name}? Prefer setting an exit date for anyone who has been paid.`, async () => { await capi('DELETE', `/employees/${emp.id}`); toast('Employee deleted.'); render(); }), close: true }],
+    actions: [{ label: isNew ? 'Add employee' : 'Save', cls: 'btn-primary', onClick: async () => {
+      if (isNew) await capi('POST', '/employees', read()); else await capi('PUT', `/employees/${emp.id}`, read());
+      toast('Employee saved.'); render();
+    } }]
+  });
+}
+
+function importModal() {
+  const ta = h('textarea', { rows: 10, placeholder: 'Paste CSV here, or choose a file…' });
+  const file = h('input', { type: 'file', accept: '.csv,text/csv', onchange: async (e) => { ta.value = await e.target.files[0].text(); } });
+  modal({
+    title: 'Import employees from CSV',
+    body: h('div', {}, h('p', {}, 'Download the ', h('a', { href: curl('/employees/import-template.csv') }, 'template'), ' (dates as YYYY-MM-DD or DD-MM-YYYY; Y/N for PF/ESI/PT). Existing codes are skipped.'), file, h('div', { style: 'margin-top:10px' }, ta)),
+    actions: [{ label: 'Import', cls: 'btn-primary', onClick: async () => {
+      const r = await capi('POST', '/employees/import', { csv: ta.value });
+      toast(`Imported ${r.imported} employee(s).`);
+      if (r.errors.length) modal({ title: 'Some rows were skipped', body: h('ul', {}, r.errors.map((e) => h('li', {}, e))) });
+      render();
+    } }]
+  });
+}
+
+PAGES.employees = async () => {
+  let filter = 'active', q = '';
+  const listWrap = h('div');
+  const draw = () => {
+    const rows = state.employees.filter((e) => (filter === 'all' || (filter === 'active') === isActive(e)) &&
+      (!q || `${e.name} ${e.code} ${e.department || ''} ${e.designation || ''}`.toLowerCase().includes(q)));
+    listWrap.replaceChildren(table([
+      { label: 'Code', key: 'code' },
+      { label: 'Name', render: (e) => h('strong', {}, e.name) },
+      { label: 'Designation', key: 'designation' },
+      { label: 'Department', key: 'department' },
+      { label: 'Joined', render: (e) => dmy(e.doj) },
+      { label: 'Monthly gross', num: true, render: (e) => num(monthlyGross(e)) },
+      { label: 'PF', render: (e) => (e.pfApplicable ? (e.uan ? pill('approved', 'UAN') : pill('pending', 'no UAN')) : '—') },
+      { label: 'ESI', render: (e) => (e.esiApplicable ? (monthlyGross(e) <= 21000 || e.esiContinueCover ? pill('approved', 'covered') : pill('', 'above limit')) : '—') },
+      { label: 'Status', render: (e) => (isActive(e) ? pill('approved', 'active') : pill('', `exited ${dmy(e.exitDate)}`)) }
+    ], rows, { onRow: (e) => employeeModal(e), empty: state.employees.length ? 'No employees match.' : 'No employees yet — add one or import a CSV.' }));
+  };
+  draw();
+  const search = h('input', { placeholder: 'Search name, code, department…', oninput: (e) => { q = e.target.value.toLowerCase(); draw(); } });
+  const sel = h('select', { onchange: (e) => { filter = e.target.value; draw(); } }, h('option', { value: 'active' }, 'Active'), h('option', { value: 'exited' }, 'Exited'), h('option', { value: 'all' }, 'All'));
+  return h('div', {}, pageHead('Employees', `${state.employees.filter(isActive).length} active`, search, sel,
+    h('button', { onclick: importModal }, 'Import CSV'), h('button', { class: 'btn-primary', onclick: () => employeeModal() }, '+ Add employee')),
+  h('div', { class: 'card' }, listWrap));
+};
+
+// ------------------------------------------------------------------ payroll
+PAGES.payroll = async (runId) => {
+  if (runId) return runPage(runId);
+  const runs = await capi('GET', '/runs');
+  const monthIn = h('input', { type: 'month', value: new Date().toISOString().slice(0, 7) });
+  const create = async () => {
+    try { const r = await capi('POST', '/runs', { month: monthIn.value }); go(`#/payroll/${r.id}`); } catch (e) { fail(e); }
+  };
+  return h('div', {}, pageHead('Payroll Runs', 'One run per month. Finalize to lock it and record loan recoveries.', monthIn, h('button', { class: 'btn-primary', onclick: create }, 'Start payroll')),
+    h('div', { class: 'card' }, table([
+      { label: 'Month', render: (r) => h('strong', {}, monthLabel(r.month)) },
+      { label: 'Status', render: (r) => pill(r.status) },
+      { label: 'Employees', num: true, render: (r) => r.totals.employees },
+      { label: 'Gross', num: true, render: (r) => num(r.totals.gross) },
+      { label: 'Deductions', num: true, render: (r) => num(r.totals.deductions) },
+      { label: 'Net pay', num: true, render: (r) => num(r.totals.net) },
+      { label: 'PF challan', num: true, render: (r) => num(r.challan.total) },
+      { label: 'ESI', num: true, render: (r) => num(r.esiSummary.total) },
+      { label: 'CTC', num: true, render: (r) => num(r.totals.employerCost) }
+    ], runs, { onRow: (r) => go(`#/payroll/${r.id}`), empty: 'No payroll runs yet. Pick a month and click Start payroll.' })));
+};
+
+const INPUT_COLS = [
+  { key: 'lopDays', label: 'LOP days' }, { key: 'arrears', label: 'Arrears' }, { key: 'overtime', label: 'Overtime' },
+  { key: 'incentive', label: 'Incentive' }, { key: 'bonus', label: 'Bonus' }, { key: 'reimbursement', label: 'Reimb.' },
+  { key: 'loanRecovery', label: 'Loan EMI' }, { key: 'otherDeduction', label: 'Other ded.' }, { key: 'tdsOverride', label: 'TDS' }
+];
+
+function rowDetail(run, row) {
+  const x = row.result;
+  const line = (k, v) => [h('div', {}, k), h('div', {}, inr(v))];
+  const earn = [...state.meta.fixedComponents, ...state.meta.variableEarnings].filter((c) => x.earnings[c.key]).flatMap((c) => line(c.label, x.earnings[c.key]));
+  modal({
+    title: `${row.emp.name} — ${monthLabel(run.month)}`,
+    body: h('div', {},
+      x.warnings.length ? h('div', { class: 'notice' }, x.warnings.join(' ')) : null,
+      h('p', { class: 'muted' }, `Days in month ${x.daysInMonth} · On rolls ${x.onRollsDays} · LOP ${x.lopDays} · Paid ${x.paidDays}`),
+      h('div', { class: 'grid two' },
+        h('div', {}, h('h3', {}, 'Earnings'), h('div', { class: 'kv' }, earn, h('div', { class: 'total' }, 'Gross'), h('div', { class: 'total' }, inr(x.gross)))),
+        h('div', {}, h('h3', {}, 'Deductions'), h('div', { class: 'kv' },
+          line('PF (12%)', x.deductions.pf), line('VPF', x.deductions.vpf), line('ESI (0.75%)', x.deductions.esi), line(`Prof. Tax (${x.ptState})`, x.deductions.pt),
+          line('LWF', x.deductions.lwf), line(`TDS (estimate ${inr(x.tdsEstimate)})`, x.deductions.tds), line('Loan / advance', x.deductions.loan), line('Other', x.deductions.other),
+          h('div', { class: 'total' }, 'Net pay'), h('div', { class: 'total' }, inr(x.net)))),
+        h('div', {}, h('h3', {}, 'PF'), h('div', { class: 'kv' },
+          line('PF wages (actual)', x.pf.wages), line('EPF wages', x.pf.epfWages), line('EPS wages', x.pf.epsWages), line('EDLI wages', x.pf.edliWages),
+          line('Employer EPS (8.33%)', x.pf.eps), line('Employer EPF (3.67%)', x.pf.employerEpf), line('EDLI (0.5%)', x.pf.edli))),
+        h('div', {}, h('h3', {}, 'ESI & employer cost'), h('div', { class: 'kv' },
+          line('ESI wages', x.esi.wages), line('Employer ESI (3.25%)', x.esi.employer), line('Employer LWF', x.lwf.employer),
+          h('div', { class: 'total' }, 'Cost to company'), h('div', { class: 'total' }, inr(x.employerCost)))))),
+    actions: [{ label: 'Open payslip PDF', cls: 'btn-primary', onClick: () => { window.open(curl(`/runs/${run.id}/payslips.pdf?employee=${row.employeeId}`), '_blank'); } }]
+  });
+}
+
+async function runPage(runId) {
+  const run = await capi('GET', `/runs/${runId}`);
+  const locked = run.status !== 'draft';
+  const changes = {};
+  const saveBtn = h('button', { class: 'btn-primary', disabled: true, onclick: async () => {
+    try { await capi('PUT', `/runs/${run.id}`, { inputs: changes }); toast('Saved and recalculated.'); render(); } catch (e) { fail(e); }
+  } }, 'Save & recalculate');
+
+  const cell = (row, key) => {
+    const auto = (key === 'lopDays' && !row.input.lopManual) || (key === 'loanRecovery' && !row.input.loanManual);
+    const val = row.input[key];
+    return h('input', {
+      type: 'number', min: 0, step: key === 'lopDays' ? 0.5 : 1, disabled: locked,
+      value: key === 'tdsOverride' ? (val === undefined || val === '' ? '' : val) : (val || ''),
+      placeholder: key === 'tdsOverride' ? String(row.result.tdsEstimate) : '0',
+      title: auto ? 'Auto-filled (from approved unpaid leave / active loans). Editing overrides it.' : (key === 'tdsOverride' ? 'Blank = auto estimate' : ''),
+      oninput: (e) => { changes[row.employeeId] = { ...(changes[row.employeeId] || {}), [key]: e.target.value }; e.target.classList.add('changed'); saveBtn.disabled = false; }
+    });
+  };
+
+  const T = run.totals;
+  const grid = h('div', { class: 'table-wrap' }, h('table', { class: 'run-grid' },
+    h('thead', {}, h('tr', {}, h('th', {}, 'Employee'), h('th', { class: 'num' }, 'Paid days'), INPUT_COLS.map((c) => h('th', { class: 'num' }, c.label)), ['Gross', 'PF', 'ESI', 'PT', 'TDS', 'Deductions', 'Net pay'].map((x) => h('th', { class: 'num' }, x)), h('th', {}, ''))),
+    h('tbody', {}, run.rows.map((row) => h('tr', {},
+      h('td', {}, h('a', { href: 'javascript:void 0', onclick: () => rowDetail(run, row) }, row.emp.name), h('div', { class: 'help' }, row.emp.code, ' ', row.result.warnings.length ? h('span', { class: 'warn-icon', title: row.result.warnings.join('\n') }, '⚠') : '')),
+      h('td', { class: 'num' }, `${row.result.paidDays}/${row.result.daysInMonth}`),
+      INPUT_COLS.map((c) => h('td', { class: 'num' }, cell(row, c.key))),
+      h('td', { class: 'num' }, num(row.result.gross)), h('td', { class: 'num' }, num(row.result.deductions.pf + row.result.deductions.vpf)),
+      h('td', { class: 'num' }, num(row.result.deductions.esi)), h('td', { class: 'num' }, num(row.result.deductions.pt)), h('td', { class: 'num' }, num(row.result.deductions.tds)),
+      h('td', { class: 'num' }, num(row.result.totalDeductions)), h('td', { class: 'num' }, h('strong', {}, num(row.result.net))),
+      h('td', {}, !locked && (row.input.lopManual || row.input.loanManual) ? h('button', { class: 'btn-sm', title: 'Reset LOP / loan EMI to automatic', onclick: async () => { await capi('PUT', `/runs/${run.id}`, { inputs: { [row.employeeId]: { resetAuto: true } } }); render(); } }, '↺ auto') : '')))),
+    h('tfoot', {}, h('tr', {}, h('td', {}, `Total (${T.employees})`), h('td', {}), INPUT_COLS.map(() => h('td', {})),
+      [T.gross, T.pfEmployee + T.vpf, T.esiEmployee, T.pt, T.tds, T.deductions, T.net].map((v) => h('td', { class: 'num' }, num(v))), h('td', {})))));
+
+  const dl = (file, label) => h('a', { class: 'btn btn-sm', href: curl(`/runs/${run.id}/export/${file}`) }, label);
+  const actions = locked
+    ? [h('button', { onclick: () => confirmBox('Reopen this payroll for editing? Loan recoveries recorded at finalization will be reversed until you finalize again.', async () => { await capi('POST', `/runs/${run.id}/reopen`); render(); }, 'Reopen') }, 'Reopen')]
+    : [saveBtn,
+      h('button', { class: 'btn-danger', onclick: () => confirmBox(`Delete the ${monthLabel(run.month)} draft payroll?`, async () => { await capi('DELETE', `/runs/${run.id}`); go('#/payroll'); }) }, 'Delete draft'),
+      h('button', { onclick: () => {
+        if (!saveBtn.disabled) return toast('Save your changes first.', true);
+        confirmBox(`Finalize ${monthLabel(run.month)} payroll? It will be locked and loan EMIs recorded.`, async () => { await capi('POST', `/runs/${run.id}/finalize`); toast('Payroll finalized.'); render(); }, 'Finalize');
+      } }, 'Finalize ✓')];
+
+  return h('div', {},
+    pageHead(`Payroll — ${monthLabel(run.month)}`, h('span', {}, pill(run.status), ' ', locked ? `Finalized ${dmy((run.finalizedAt || '').slice(0, 10))}` : 'Draft — figures refresh from employee master, approved leave and loans each time you open it.'),
+      h('button', { onclick: () => go('#/payroll') }, '← All runs'), ...actions),
+    h('div', { class: 'tiles' },
+      [['Gross', T.gross], ['Net pay', T.net], ['PF challan', run.challan.total], ['ESI challan', run.esiSummary.total], ['Prof. Tax', T.pt], ['TDS', T.tds], ['Cost to company', T.employerCost]]
+        .map(([k, v]) => h('div', { class: 'tile' }, h('div', { class: 'k' }, k), h('div', { class: 'v' }, inr(v))))),
+    h('div', { class: 'card' }, h('div', { class: 'toolbar', style: 'margin-bottom:12px' },
+      h('a', { class: 'btn btn-sm', target: '_blank', href: curl(`/runs/${run.id}/payslips.pdf`) }, '📄 All payslips (PDF)'),
+      dl('register.csv', 'Salary register'), dl('bank.csv', 'Bank transfer sheet'), dl('ecr.txt', 'PF ECR file'), dl('esic.csv', 'ESIC upload'), dl('pt.csv', 'PT report'), dl('tds.csv', 'TDS report')),
+    grid,
+    h('p', { class: 'help' }, 'Click an employee for the full breakdown and their payslip. LOP and Loan EMI fill automatically from approved unpaid leave and active loans; TDS shows the new/old-regime estimate as a placeholder — type a figure to override.')));
+}
+
+// ------------------------------------------------------------------ compliance
+PAGES.compliance = async (runId) => {
+  const runs = await capi('GET', '/runs');
+  if (!runs.length) return h('div', {}, pageHead('PF / ESI / PT / TDS'), h('div', { class: 'card empty' }, 'Run a payroll first — challans and return files are generated from it.'));
+  const run = await capi('GET', `/runs/${runId || runs[0].id}`);
+  const c = company();
+  const sel = h('select', { onchange: (e) => go(`#/compliance/${e.target.value}`) }, runs.map((r) => h('option', { value: r.id }, `${monthLabel(r.month)} (${r.status})`)));
+  sel.value = run.id;
+  const ch = run.challan, es = run.esiSummary;
+  const dl = (file, label) => h('a', { class: 'btn btn-sm', href: curl(`/runs/${run.id}/export/${file}`) }, label);
+  const kv = (pairs) => h('div', { class: 'kv' }, pairs.map(([k, v, total]) => [h('div', { class: total ? 'total' : '' }, k), h('div', { class: total ? 'total' : '' }, typeof v === 'number' ? inr(v) : v)]));
+
+  const ptByState = {};
+  run.rows.forEach((r) => { if (r.result.pt) { const s = r.result.ptState; ptByState[s] = ptByState[s] || { n: 0, amt: 0 }; ptByState[s].n++; ptByState[s].amt += r.result.pt; } });
+  const issues = run.rows.flatMap((r) => r.result.warnings.map((w) => ({ name: `${r.emp.name} (${r.emp.code})`, w })));
+  const [y, m] = run.month.split('-').map(Number);
+  const next = new Date(Date.UTC(y, m, 1)).toISOString().slice(0, 7);
+  const tdsTotal = run.rows.reduce((s, r) => s + r.result.tds, 0);
+  const quarter = m <= 3 ? 'Q4 (Jan–Mar) — 24Q due 31 May' : m <= 6 ? 'Q1 (Apr–Jun) — 24Q due 31 Jul' : m <= 9 ? 'Q2 (Jul–Sep) — 24Q due 31 Oct' : 'Q3 (Oct–Dec) — 24Q due 31 Jan';
+
+  return h('div', {}, pageHead('Statutory Compliance', `${c.name} · PF code ${c.pfCode || '—'} · ESI code ${c.esiCode || '—'}`, sel),
+    run.status === 'draft' ? h('div', { class: 'notice' }, 'This payroll is still a draft — finalize it before filing.') : null,
+    issues.length ? h('div', { class: 'notice' }, h('strong', {}, `${issues.length} data issue(s) to fix before filing:`), h('ul', {}, issues.map((i) => h('li', {}, `${i.name}: ${i.w}`)))) : h('div', { class: 'info' }, 'No data issues found for this month.'),
+    h('div', { class: 'grid two' },
+      h('div', { class: 'card' }, h('h2', {}, `EPF challan — ${monthLabel(run.month)}`), h('p', { class: 'help' }, `Due by 15-${next.slice(5)}-${next.slice(0, 4)}. Upload the ECR on the EPFO unified portal, then pay the TRRN.`),
+        kv([['Members', String(ch.members)], ['EPF wages', ch.epfWages], ['EPS wages', ch.epsWages], ['EDLI wages', ch.edliWages],
+          ['A/c 1 — EPF (employee share incl. VPF)', ch.ac1Employee], ['A/c 1 — EPF (employer 3.67%)', ch.ac1Employer], ['A/c 2 — Admin charges (0.5%, min ₹500)', ch.ac2],
+          ['A/c 10 — EPS (8.33%)', ch.ac10], ['A/c 21 — EDLI (0.5%)', ch.ac21], ['A/c 22 — EDLI admin', ch.ac22], ['Total PF challan', ch.total, true]]),
+        h('div', { class: 'toolbar', style: 'margin-top:12px' }, dl('ecr.txt', 'Download ECR (.txt)'))),
+      h('div', { class: 'card' }, h('h2', {}, `ESI — ${monthLabel(run.month)}`), h('p', { class: 'help' }, `Due by 15-${next.slice(5)}-${next.slice(0, 4)}. Upload on the ESIC portal (Monthly Contribution → upload).`),
+        kv([['Covered employees', String(es.members)], ['ESI wages', es.wages], ['Employee share (0.75%)', es.employee], ['Employer share (3.25%)', es.employer], ['Total ESI challan', es.total, true]]),
+        h('div', { class: 'toolbar', style: 'margin-top:12px' }, dl('esic.csv', 'Download ESIC upload'))),
+      h('div', { class: 'card' }, h('h2', {}, 'Professional Tax'),
+        Object.keys(ptByState).length ? kv([...Object.entries(ptByState).map(([s, v]) => [`${(state.meta.ptStates.find((x) => x.code === s) || {}).label || s} (${v.n} emp)`, v.amt]), ['Total PT', run.totals.pt, true]]) : h('p', { class: 'muted' }, 'No PT deducted this month.'),
+        h('div', { class: 'toolbar', style: 'margin-top:12px' }, dl('pt.csv', 'Download PT report'))),
+      h('div', { class: 'card' }, h('h2', {}, 'TDS on salary (Sec 192)'),
+        kv([['Employees with TDS', String(run.rows.filter((r) => r.result.tds > 0).length)], ['TDS deducted', tdsTotal, true]]),
+        h('p', { class: 'help' }, `Deposit via Challan ITNS 281 by 07-${next.slice(5)}-${next.slice(0, 4)}${m === 3 ? ' (March: by 30 April)' : ''}. Quarter: ${quarter}.`),
+        h('div', { class: 'toolbar', style: 'margin-top:12px' }, dl('tds.csv', 'Download TDS report'))),
+      h('div', { class: 'card' }, h('h2', {}, 'Labour Welfare Fund'),
+        kv([['Employee contribution', run.totals.lwfEmployee], ['Employer contribution', run.totals.lwfEmployer], ['Total LWF', run.totals.lwfEmployee + run.totals.lwfEmployer, true]]),
+        h('p', { class: 'help' }, `Deducted in months: ${c.lwfMonths || '—'} (set in Company Settings).`))));
+};
+
+// ------------------------------------------------------------------ loans
+PAGES.loans = async () => {
+  const loans = await capi('GET', '/loans');
+  const rec = (l) => (l.recoveries || []).reduce((s, r) => s + r.amount, 0);
+  const edit = (loan) => {
+    const f = form([
+      { key: 'employeeId', label: 'Employee', type: 'select', options: empOptions(state.employees.filter(isActive)) },
+      { key: 'type', label: 'Type', type: 'select', options: ['Loan', 'Salary Advance'].map((x) => ({ value: x, label: x })) },
+      { key: 'amount', label: 'Amount (₹)', type: 'number', required: true },
+      { key: 'emi', label: 'Monthly EMI (₹)', type: 'number', required: true },
+      { key: 'startMonth', label: 'Recovery starts', type: 'month', default: new Date().toISOString().slice(0, 7) },
+      { key: 'note', label: 'Note', wide: true }
+    ], loan || {});
+    modal({ title: loan ? 'Edit loan / advance' : 'New loan / advance', narrow: true,
+      body: h('div', {}, f.node, loan && loan.recoveries && loan.recoveries.length ? h('div', {}, h('h3', {}, 'Recovered'), h('ul', { class: 'plain' }, loan.recoveries.map((r) => h('li', {}, monthLabel(r.month), h('strong', {}, inr(r.amount)))))) : null),
+      left: loan ? [{ label: 'Delete', cls: 'btn-danger', onClick: async () => { await capi('DELETE', `/loans/${loan.id}`); render(); } }] : [],
+      actions: [{ label: 'Save', cls: 'btn-primary', onClick: async () => { if (loan) await capi('PUT', `/loans/${loan.id}`, f.read()); else await capi('POST', '/loans', f.read()); toast('Saved.'); render(); } }] });
+  };
+  return h('div', {}, pageHead('Loans & Advances', 'EMIs are deducted automatically in payroll and recorded when the run is finalized.', h('button', { class: 'btn-primary', onclick: () => edit() }, '+ New loan / advance')),
+    h('div', { class: 'card' }, table([
+      { label: 'Employee', render: (l) => empName(l.employeeId) },
+      { label: 'Type', key: 'type' },
+      { label: 'Amount', num: true, key: 'amount' },
+      { label: 'EMI', num: true, key: 'emi' },
+      { label: 'Starts', render: (l) => monthLabel(l.startMonth) },
+      { label: 'Recovered', num: true, render: (l) => num(rec(l)) },
+      { label: 'Outstanding', num: true, render: (l) => h('strong', {}, num(l.amount - rec(l))) },
+      { label: 'Status', render: (l) => (l.amount - rec(l) <= 0 ? pill('approved', 'closed') : pill('open', 'active')) }
+    ], loans, { onRow: edit, empty: 'No loans or advances.' })));
+};
+
+// ------------------------------------------------------------------ leave
+PAGES.leave = async () => {
+  const c = company();
+  const leaves = await capi('GET', '/leaves');
+  let filter = 'pending';
+  const typeName = (code) => ((c.leaveTypes || []).find((t) => t.code === code) || {}).name || code;
+  const listWrap = h('div');
+  const act = async (l, action, force) => {
+    try { await capi('POST', `/leaves/${l.id}/${action}`, { force }); toast({ approve: 'Leave approved.', reject: 'Leave rejected.', cancel: 'Leave cancelled.' }[action]); render(); } catch (e) {
+      if (action === 'approve' && /left but/.test(e.message)) confirmBox(e.message, () => act(l, 'approve', true), 'Approve anyway'); else fail(e);
+    }
+  };
+  const draw = () => listWrap.replaceChildren(table([
+    { label: 'Employee', render: (l) => empName(l.employeeId) },
+    { label: 'Type', render: (l) => typeName(l.type) },
+    { label: 'From', render: (l) => dmy(l.from) },
+    { label: 'To', render: (l) => (l.halfDay ? 'half day' : dmy(l.to)) },
+    { label: 'Days', num: true, render: (l) => l.days },
+    { label: 'Reason', key: 'reason' },
+    { label: 'Status', render: (l) => pill(l.status) },
+    { label: '', render: (l) => h('div', { class: 'toolbar' },
+      l.status === 'pending' && h('button', { class: 'btn-sm btn-primary', onclick: () => act(l, 'approve') }, 'Approve'),
+      l.status === 'pending' && h('button', { class: 'btn-sm btn-danger', onclick: () => act(l, 'reject') }, 'Reject'),
+      l.status === 'approved' && h('button', { class: 'btn-sm', onclick: () => act(l, 'cancel') }, 'Cancel')) }
+  ], leaves.filter((l) => filter === 'all' || l.status === filter), { empty: 'No leave applications here.' }));
+  draw();
+
+  const apply = () => {
+    const f = form([
+      { key: 'employeeId', label: 'Employee', type: 'select', options: empOptions(state.employees.filter(isActive)) },
+      { key: 'type', label: 'Leave type', type: 'select', options: (c.leaveTypes || []).map((t) => ({ value: t.code, label: `${t.name}${t.paid ? '' : ' (unpaid)'}` })) },
+      { key: 'from', label: 'From', type: 'date', default: todayIso() },
+      { key: 'to', label: 'To', type: 'date', default: todayIso() },
+      { key: 'halfDay', label: 'Half day', type: 'checkbox' },
+      { key: 'reason', label: 'Reason', wide: true }
+    ]);
+    modal({ title: 'Record leave application', narrow: true, body: f.node, actions: [{ label: 'Submit', cls: 'btn-primary', onClick: async () => { await capi('POST', '/leaves', f.read()); toast('Leave recorded — approve it from the list.'); render(); } }] });
+  };
+
+  const balEmp = h('select', {}, empOptions(state.employees.filter(isActive)).map((o) => h('option', { value: o.value }, o.label)));
+  const balYear = h('input', { type: 'number', value: new Date().getFullYear(), style: 'width:90px' });
+  const balWrap = h('div');
+  const loadBal = async () => {
+    if (!balEmp.value) return;
+    try {
+      const b = await capi('GET', `/employees/${balEmp.value}/leave-balance?year=${balYear.value}`);
+      balWrap.replaceChildren(table([{ label: 'Leave type', key: 'name' }, { label: 'Opening', num: true, key: 'opening' }, { label: 'Credited', num: true, key: 'quota' }, { label: 'Used', num: true, key: 'used' }, { label: 'Balance', num: true, render: (x) => (x.balance === null ? '—' : h('strong', {}, x.balance)) }], b));
+    } catch (e) { fail(e); }
+  };
+  balEmp.onchange = loadBal; balYear.onchange = loadBal;
+  loadBal();
+
+  const sel = h('select', { onchange: (e) => { filter = e.target.value; draw(); } }, ['pending', 'approved', 'rejected', 'cancelled', 'all'].map((s) => h('option', { value: s }, s[0].toUpperCase() + s.slice(1))));
+  return h('div', {}, pageHead('Leave Management', `${leaves.filter((l) => l.status === 'pending').length} pending`, sel, h('button', { class: 'btn-primary', onclick: apply }, '+ Record leave')),
+    h('div', { class: 'card' }, listWrap),
+    h('div', { class: 'card' }, h('h2', {}, 'Leave balance'), h('div', { class: 'toolbar', style: 'margin-bottom:10px' }, balEmp, balYear), balWrap));
+};
+
+// ------------------------------------------------------------------ helpdesk
+const TICKET_STATUS = ['open', 'in_progress', 'resolved', 'closed'];
+PAGES.helpdesk = async () => {
+  const tickets = (await capi('GET', '/tickets')).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  let filter = 'active';
+  const listWrap = h('div');
+  const prio = { high: 'red', medium: 'amber', low: '' };
+  const draw = () => listWrap.replaceChildren(table([
+    { label: 'Subject', render: (t) => h('strong', {}, t.subject) },
+    { label: 'Employee', render: (t) => (t.employeeId ? empName(t.employeeId) : '—') },
+    { label: 'Category', key: 'category' },
+    { label: 'Priority', render: (t) => h('span', { class: `pill ${prio[t.priority] || ''}` }, t.priority) },
+    { label: 'Status', render: (t) => pill(t.status) },
+    { label: 'Replies', num: true, render: (t) => (t.comments || []).length },
+    { label: 'Updated', render: (t) => dmy(t.updatedAt.slice(0, 10)) }
+  ], tickets.filter((t) => filter === 'all' || (filter === 'active' ? ['open', 'in_progress'].includes(t.status) : t.status === filter)), { onRow: openTicket, empty: 'No tickets.' }));
+  draw();
+
+  function newTicket() {
+    const f = form([
+      { key: 'employeeId', label: 'Raised by', type: 'select', options: empOptions(state.employees, '— (HR / general)') },
+      { key: 'category', label: 'Category', type: 'select', options: ['Payroll', 'PF / UAN', 'ESI', 'Tax / Form 16', 'Leave & attendance', 'Reimbursement', 'Letters / documents', 'IT / assets', 'Grievance', 'Other'].map((x) => ({ value: x, label: x })) },
+      { key: 'priority', label: 'Priority', type: 'select', default: 'medium', options: ['low', 'medium', 'high'].map((x) => ({ value: x, label: x })) },
+      { key: 'subject', label: 'Subject', required: true, wide: true },
+      { key: 'description', label: 'Details', type: 'textarea', wide: true, rows: 4 }
+    ]);
+    modal({ title: 'New helpdesk ticket', body: f.node, actions: [{ label: 'Create ticket', cls: 'btn-primary', onClick: async () => { await capi('POST', '/tickets', f.read()); toast('Ticket created.'); render(); } }] });
+  }
+
+  function openTicket(t) {
+    const status = h('select', {}, TICKET_STATUS.map((s) => h('option', { value: s }, s.replace('_', ' '))));
+    status.value = t.status;
+    const reply = h('textarea', { rows: 3, placeholder: 'Write a reply / resolution note…' });
+    modal({
+      title: t.subject,
+      body: h('div', {},
+        h('p', { class: 'muted' }, `${t.category} · ${t.employeeId ? empName(t.employeeId) : 'General'} · raised ${dmy(t.createdAt.slice(0, 10))}`),
+        t.description ? h('p', { style: 'white-space:pre-wrap' }, t.description) : null,
+        h('div', { class: 'thread' }, (t.comments || []).map((cm) => h('div', {}, h('div', { class: 'meta' }, `${cm.by} · ${new Date(cm.at).toLocaleString('en-IN')}`), h('p', {}, cm.text)))),
+        h('div', { class: 'field' }, h('label', {}, 'Status'), status),
+        h('div', { class: 'field', style: 'margin-top:10px' }, h('label', {}, 'Reply'), reply)),
+      left: [{ label: 'Delete', cls: 'btn-danger', onClick: async () => { await capi('DELETE', `/tickets/${t.id}`); render(); } }],
+      actions: [{ label: 'Save', cls: 'btn-primary', onClick: async () => {
+        if (reply.value.trim()) await capi('POST', `/tickets/${t.id}/comments`, { text: reply.value });
+        if (status.value !== t.status) await capi('PUT', `/tickets/${t.id}`, { status: status.value });
+        toast('Ticket updated.'); render();
+      } }]
+    });
+  }
+
+  const sel = h('select', { onchange: (e) => { filter = e.target.value; draw(); } }, [['active', 'Open & in progress'], ['resolved', 'Resolved'], ['closed', 'Closed'], ['all', 'All']].map(([v, l]) => h('option', { value: v }, l)));
+  return h('div', {}, pageHead('HR Helpdesk', 'Employee queries on salary, PF, tax, leave and more.', sel, h('button', { class: 'btn-primary', onclick: newTicket }, '+ New ticket')), h('div', { class: 'card' }, listWrap));
+};
+
+// ------------------------------------------------------------------ notices & holidays
+PAGES.notices = async () => {
+  const [anns, hols] = await Promise.all([capi('GET', '/announcements'), capi('GET', '/holidays')]);
+  anns.sort((a, b) => (b.pinned - a.pinned) || b.createdAt.localeCompare(a.createdAt));
+  hols.sort((a, b) => a.date.localeCompare(b.date));
+  const editAnn = (a) => {
+    const f = form([{ key: 'title', label: 'Title', required: true, wide: true }, { key: 'body', label: 'Message', type: 'textarea', wide: true, rows: 5 }, { key: 'pinned', label: 'Pin to top', type: 'checkbox' }], a || {});
+    modal({ title: a ? 'Edit announcement' : 'New announcement', body: f.node,
+      left: a ? [{ label: 'Delete', cls: 'btn-danger', onClick: async () => { await capi('DELETE', `/announcements/${a.id}`); render(); } }] : [],
+      actions: [{ label: 'Publish', cls: 'btn-primary', onClick: async () => { if (a) await capi('PUT', `/announcements/${a.id}`, f.read()); else await capi('POST', '/announcements', f.read()); render(); } }] });
+  };
+  const addHol = () => {
+    const f = form([{ key: 'date', label: 'Date', type: 'date', required: true }, { key: 'name', label: 'Holiday', required: true }, { key: 'optional', label: 'Optional / restricted holiday', type: 'checkbox' }]);
+    modal({ title: 'Add holiday', narrow: true, body: f.node, actions: [{ label: 'Add', cls: 'btn-primary', onClick: async () => { await capi('POST', '/holidays', f.read()); render(); } }] });
+  };
+  const addNational = async () => {
+    const y = prompt('Add national holidays for which year?', String(new Date().getFullYear()));
+    if (!/^\d{4}$/.test(y || '')) return;
+    const list = [[`${y}-01-26`, 'Republic Day'], [`${y}-05-01`, 'Labour Day / Maharashtra Day'], [`${y}-08-15`, 'Independence Day'], [`${y}-10-02`, 'Gandhi Jayanti']];
+    for (const [date, name] of list) if (!hols.some((x) => x.date === date)) await capi('POST', '/holidays', { date, name });
+    toast('National holidays added. Add festival holidays for your state as needed.'); render();
+  };
+  return h('div', {}, pageHead('Notices & Holidays', ''),
+    h('div', { class: 'grid two' },
+      h('div', { class: 'card' }, h('div', { class: 'page-head' }, h('h2', {}, 'Announcements'), h('button', { class: 'btn-primary btn-sm', onclick: () => editAnn() }, '+ New')),
+        anns.length ? anns.map((a) => h('div', { class: 'thread', style: 'cursor:pointer', onclick: () => editAnn(a) },
+          h('div', { class: 'meta' }, a.pinned ? '📌 Pinned · ' : '', dmy(a.createdAt.slice(0, 10))), h('strong', {}, a.title), h('p', {}, a.body))) : h('div', { class: 'empty' }, 'No announcements.')),
+      h('div', { class: 'card' }, h('div', { class: 'page-head' }, h('h2', {}, 'Holiday calendar'), h('div', { class: 'toolbar' }, h('button', { class: 'btn-sm', onclick: addNational }, '+ National holidays'), h('button', { class: 'btn-primary btn-sm', onclick: addHol }, '+ Holiday'))),
+        table([{ label: 'Date', render: (x) => dmy(x.date) }, { label: 'Day', render: (x) => new Date(`${x.date}T00:00:00`).toLocaleDateString('en-IN', { weekday: 'short' }) }, { label: 'Holiday', render: (x) => [x.name, x.optional ? ' (optional)' : ''] },
+          { label: '', render: (x) => h('button', { class: 'btn-sm btn-danger', onclick: async () => { await capi('DELETE', `/holidays/${x.id}`); render(); } }, 'Remove') }], hols, { empty: 'No holidays added.' }))));
+};
+
+// ------------------------------------------------------------------ letters & F&F
+PAGES.letters = async () => {
+  const c = company();
+  const types = state.meta.letterTypes;
+  const empSel = h('select', {}, empOptions().map((o) => h('option', { value: o.value }, o.label)));
+  const typeSel = h('select', {}, types.map((t) => h('option', { value: t.key }, t.title)));
+  const gen = h('div', { class: 'card' }, h('h2', {}, 'Generate a letter'),
+    h('div', { class: 'toolbar' }, empSel, typeSel, h('button', { class: 'btn-primary', onclick: () => { if (!empSel.value) return toast('Add an employee first.', true); window.open(curl(`/letters/${typeSel.value}/${empSel.value}.pdf`), '_blank'); } }, 'Open PDF')),
+    h('p', { class: 'help' }, 'Offer and appointment letters include a salary-structure annexure. Experience and relieving letters use the exit date on the employee record.'));
+
+  // Template editor
+  const tplType = h('select', {}, types.map((t) => h('option', { value: t.key }, t.title)));
+  const tplTitle = h('input', { style: 'width:100%' });
+  const tplBody = h('textarea', { rows: 16, style: 'font-family:ui-monospace,monospace;font-size:12.5px' });
+  const loadTpl = () => {
+    const t = (c.letterTemplates || {})[tplType.value] || state.meta.defaultTemplates[tplType.value];
+    tplTitle.value = t.title; tplBody.value = t.body;
+  };
+  tplType.onchange = loadTpl; loadTpl();
+  const saveTpl = async (reset) => {
+    const lt = { ...(c.letterTemplates || {}) };
+    if (reset) delete lt[tplType.value]; else lt[tplType.value] = { title: tplTitle.value, body: tplBody.value };
+    try { await api('PUT', `/api/companies/${c.id}`, { letterTemplates: lt }); await loadCompanies(); toast(reset ? 'Template reset to default.' : 'Template saved.'); render(); } catch (e) { fail(e); }
+  };
+  const tpl = h('div', { class: 'card' }, h('h2', {}, 'Letter templates'),
+    h('div', { class: 'toolbar', style: 'margin-bottom:10px' }, tplType, h('button', { class: 'btn-primary btn-sm', onclick: () => saveTpl(false) }, 'Save template'), h('button', { class: 'btn-sm', onclick: () => saveTpl(true) }, 'Reset to default')),
+    h('div', { class: 'field' }, h('label', {}, 'Title'), tplTitle), h('div', { class: 'field', style: 'margin-top:8px' }, h('label', {}, 'Body'), tplBody),
+    h('p', { class: 'help' }, 'Placeholders: ', ['name', 'code', 'designation', 'department', 'doj', 'exitDate', 'address', 'monthlyGross', 'ctcAnnual', 'ctcWords', 'companyName', 'companyAddress', 'today', 'signatory', 'signatoryTitle'].map((p) => [h('code', {}, `{{${p}}}`), ' '])));
+
+  // F&F
+  const fnfForm = form([
+    { key: 'employeeId', label: 'Employee', type: 'select', options: empOptions() },
+    { key: 'lastWorkingDay', label: 'Last working day', type: 'date', help: 'Blank = exit date on record' },
+    { key: 'elBalance', label: 'EL balance to encash', type: 'number', blankAs: '', help: 'Blank = current EL balance' },
+    { key: 'noticeShortfallDays', label: 'Notice shortfall (days)', type: 'number' },
+    { key: 'otherPayable', label: 'Other payable (₹)', type: 'number', help: 'Salary for final month, bonus, etc.' },
+    { key: 'otherRecoverable', label: 'Other recoverable (₹)', type: 'number' }
+  ]);
+  const fnfOut = h('div');
+  const fnfQuery = () => { const v = fnfForm.read(); const { employeeId, ...rest } = v; return [employeeId, new URLSearchParams(Object.entries(rest).filter(([, x]) => x !== '' && x !== 0).map(([k, x]) => [k, String(x)])).toString()]; };
+  const calc = async () => {
+    const [eid, qs] = fnfQuery();
+    if (!eid) return toast('Choose an employee.', true);
+    try {
+      const f = await capi('GET', `/fnf/${eid}?${qs}`);
+      fnfOut.replaceChildren(h('div', { class: 'kv', style: 'margin-top:14px;max-width:520px' },
+        [[`Service`, `${f.serviceYears} yrs (${f.serviceDays} days)`], [`Gratuity (${f.gratuityEligible ? `${f.gratuityYears} yrs` : 'not eligible'})`, inr(f.gratuity)], [`Leave encashment (${f.elBalance} days)`, inr(f.leaveEncashment)],
+          ['Other payable', inr(f.otherPayable)], ['Notice recovery', `− ${inr(f.noticeRecovery)}`], ['Loan outstanding', `− ${inr(f.loanOutstanding)}`], ['Other recoverable', `− ${inr(f.otherRecoverable)}`]]
+          .flatMap(([k, v]) => [h('div', {}, k), h('div', {}, v)]),
+        h('div', { class: 'total' }, 'Net settlement'), h('div', { class: 'total' }, inr(f.netSettlement))),
+      h('div', { style: 'margin-top:12px' }, h('a', { class: 'btn btn-primary', target: '_blank', href: curl(`/fnf/${eid}.pdf?${qs}`) }, 'Open F&F statement PDF')));
+    } catch (e) { fail(e); }
+  };
+  const fnf = h('div', { class: 'card' }, h('h2', {}, 'Full & Final settlement'), fnfForm.node, h('div', { style: 'margin-top:12px' }, h('button', { class: 'btn-primary', onclick: calc }, 'Calculate')), fnfOut,
+    h('p', { class: 'help' }, 'Gratuity = 15/26 × last Basic+DA × completed years (≥ 6 months rounds up), payable after ~5 years, capped at ₹20 lakh. Leave encashment = EL days × (Basic+DA)/26.'));
+
+  return h('div', {}, pageHead('Letters & Full and Final', c.name), gen, fnf, tpl);
+};
+
+// ------------------------------------------------------------------ boot
+(async () => {
+  try {
+    state.meta = await api('GET', '/api/meta');
+    await loadCompanies();
+    render();
+  } catch (e) { $main.replaceChildren(h('div', { class: 'notice' }, e.message)); }
+})();

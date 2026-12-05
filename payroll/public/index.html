@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Payroll &amp; HR</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand">Payroll <span>&amp; HR</span></div>
+    <label class="side-label" for="company-select">Company</label>
+    <select id="company-select"></select>
+    <nav id="nav">
+      <div class="nav-group">Overview</div>
+      <a data-page="dashboard">Dashboard</a>
+      <a data-page="employees">Employees</a>
+      <div class="nav-group">Payroll</div>
+      <a data-page="payroll">Payroll Runs</a>
+      <a data-page="compliance">PF / ESI / PT / TDS</a>
+      <a data-page="loans">Loans &amp; Advances</a>
+      <div class="nav-group">HR Desk</div>
+      <a data-page="leave">Leave</a>
+      <a data-page="helpdesk">Helpdesk Tickets</a>
+      <a data-page="notices">Notices &amp; Holidays</a>
+      <a data-page="letters">Letters &amp; F&amp;F</a>
+      <div class="nav-group">Setup</div>
+      <a data-page="company">Company Settings</a>
+      <a data-page="companies">All Companies</a>
+    </nav>
+  </aside>
+  <main id="main"></main>
+</div>
+<div id="modal-root"></div>
+<div id="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>
