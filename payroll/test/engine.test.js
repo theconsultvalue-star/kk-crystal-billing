@@ -195,3 +195,26 @@ test('Basic as % of CTC works from annual CTC or monthly gross; rounding options
   assert.equal(S.evaluate('ROUNDDOWN(25339, -1)', {}), 25330);
   assert.deepEqual(S.cleanRounding({ components: 'x', balance: 'sideways:7' }), { components: 'nearest', balance: { mode: 'exact', to: 1 } });
 });
+
+test('consultant: TDS u/s 194J, threshold catch-up, no PAN, GST, reimbursements', () => {
+  const c = { code: 'C1', name: 'Cons', doj: '2026-04-01', engagementType: 'consultant', monthlyFee: 100000, pan: 'ABCDE1234F' };
+  const r = e.computeEmployeePay(c, company, '2026-10', { reimbursement: 2000 });
+  assert.equal(r.kind, 'consultant');
+  assert.equal(r.pf.employee + r.esi.employee + r.deductions.pt + r.lwf.employee, 0);
+  assert.equal(r.tds, 10000); // 10% of the fee, not of the reimbursement
+  assert.equal(r.net, 92000);
+  assert.equal(e.computeEmployeePay(c, { ...company, tds194jOnReimbursement: true }, '2026-10', { reimbursement: 2000 }).tds, 10200);
+  assert.equal(e.computeEmployeePay({ ...c, tds194jType: 'technical' }, company, '2026-10', {}).tds, 2000);
+  const noPan = e.computeEmployeePay({ ...c, pan: '', gstPercent: 18 }, company, '2026-10', {});
+  assert.equal(noPan.tds, 20000);
+  assert.equal(noPan.gst, 18000);
+  assert.equal(noPan.net, 98000);
+  // Small fee: nothing till the year's total crosses ₹50,000, then catch-up (capped at the month's fee).
+  const small = { ...c, monthlyFee: 4000 };
+  assert.equal(e.computeEmployeePay(small, company, '2026-05', {}, undefined, { base: 4000, tds: 0 }).tds, 0);
+  assert.equal(e.computeEmployeePay(small, company, '2027-03', {}, undefined, { base: 48000, tds: 0 }).tds, 4000);
+  assert.equal(e.computeEmployeePay(small, company, '2026-10', {}, undefined, { base: 60000, tds: 6000 }).tds, 400);
+  // Lower-deduction certificate.
+  assert.equal(e.computeEmployeePay({ ...c, lowerTdsRate: 5 }, company, '2026-10', {}).tds, 5000);
+  assert.equal(e.fyStart('2027-02'), '2026-04');
+});

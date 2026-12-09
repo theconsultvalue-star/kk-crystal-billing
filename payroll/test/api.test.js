@@ -421,6 +421,57 @@ test('payslip download (one, several as ZIP), fixed deductions and employee self
   assert.equal((await me('GET', `${C}/runs/${nov.id}/payslips.pdf`)).status, 403);
 });
 
+test('consultants (194J) and approved claims paid with salary or fees, even after exit', async () => {
+  const C = `/api/c/${ids.c2}`;
+  // Fee needs salary rights; staff Neha has them by now, a client does not.
+  const c = await staff('POST', `${C}/employees`, { code: 'K1', name: 'Kavya Consultant', doj: '2026-12-01', engagementType: 'consultant', monthlyFee: 80000, pan: 'ABCDE1234F', tds194jType: 'professional', gstPercent: 18, gstin: '29ABCDE1234F1Z5', email: 'kavya@example.com', reimbursementAllowed: true });
+  assert.equal(c.status, 200);
+  assert.equal(c.data.feeHistory.length, 1);
+  assert.equal((await staff('POST', `${C}/employees`, { code: 'K2', name: 'Bad GST', doj: '2026-12-01', engagementType: 'consultant', gstin: '123' })).status, 400);
+  // Claim by the consultant, approved after checks.
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+  const claim = (await staff('POST', `${C}/claims`, { employeeId: c.data.id, image: png, ocrText: '', amount: 1500, expenseDate: '2026-12-03', merchant: 'Ola', category: 'local_conveyance', purpose: 'Client visit' })).data;
+  const checks = Object.fromEntries((await staff('GET', `${C}/claims/meta`)).data.checks.map((k) => [k.key, true]));
+  assert.equal((await staff('POST', `${C}/claims/${claim.id}/approve`, { checks })).status, 200);
+  // An employee who left in October with an approved claim still gets it paid in December.
+  const meera = (await staff('GET', `${C}/employees`)).data.find((e) => e.id === ids.meera);
+  const left = (await staff('POST', `${C}/employees`, { code: 'X9', name: 'Left Earlier', doj: '2026-01-01', exitDate: '2026-10-31', reimbursementAllowed: true })).data;
+  const old = (await staff('POST', `${C}/claims`, { employeeId: left.id, image: png.replace('A60e6kg', 'A60e6kh'), ocrText: 'x', amount: 700, expenseDate: '2026-10-20', merchant: 'Cafe', category: 'food', purpose: 'Team lunch' })).data;
+  assert.ok(old.id, JSON.stringify(old));
+  assert.equal((await staff('POST', `${C}/claims/${old.id}/approve`, { checks })).status, 200);
+
+  const runs = (await staff('GET', `${C}/runs`)).data;
+  const dec = runs.find((r) => r.month === '2026-12');
+  const run = (await staff('GET', `${C}/runs/${dec.id}`)).data;
+  const k = run.rows.find((r) => r.employeeId === c.data.id).result;
+  assert.equal(k.kind, 'consultant');
+  assert.equal(k.consultancy.fee, 80000);
+  assert.equal(k.gst, 14400);
+  assert.equal(k.tds, 8000);
+  assert.equal(k.earnings.reimbursement, 1500);
+  assert.equal(k.net, 80000 + 14400 - 8000 + 1500);
+  const x = run.rows.find((r) => r.employeeId === left.id);
+  assert.equal(x.offRolls, true);
+  assert.equal(x.result.net, 700);
+  assert.equal(run.totals.tds194j, 8000);
+  assert.ok(meera);
+  // Reports keep salary and consultancy apart.
+  const reg = (await staff('GET', `${C}/runs/${dec.id}/export/register.csv`)).data;
+  assert.ok(!reg.includes('Kavya'));
+  const cons = (await staff('GET', `${C}/runs/${dec.id}/export/consultants.csv`)).data;
+  assert.match(cons, /Kavya Consultant,ABCDE1234F,29ABCDE1234F1Z5,194J\(b\),80000/);
+  const tds = (await staff('GET', `${C}/runs/${dec.id}/export/tds.csv`)).data;
+  assert.match(tds, /Kavya Consultant,ABCDE1234F,194J,26Q/);
+  const pdf = await fetch(`${base}${C}/runs/${dec.id}/payslips.pdf?employee=${c.data.id}&download=1`, { headers: { Cookie: staff.cookie() } });
+  assert.match(pdf.headers.get('content-disposition'), /Payment_Advice_K1/);
+  // Finalizing marks both claims paid.
+  assert.equal((await staff('POST', `${C}/runs/${dec.id}/finalize`)).status, 200);
+  const paid = (await staff('GET', `${C}/claims?status=paid`)).data.map((p) => p.id);
+  assert.ok(paid.includes(claim.id) && paid.includes(old.id));
+  // A client login cannot set a fee.
+  assert.equal((await cust('POST', `/api/c/${ids.c1}/employees`, { code: 'K3', name: 'No', doj: '2026-12-01', engagementType: 'consultant', monthlyFee: 1 })).status, 403);
+});
+
 test('only master manages users, companies and backups', async () => {
   assert.equal((await staff('GET', '/api/users')).status, 403);
   assert.equal((await staff('POST', '/api/companies', { name: 'Nope' })).status, 403);

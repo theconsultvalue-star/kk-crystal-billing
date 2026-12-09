@@ -196,10 +196,73 @@ function drawPayslip(doc, company, run, row) {
   doc.fontSize(7.5).fillColor('#888').text('This is a computer-generated payslip and does not require a signature.', left, y + 10, { width, align: 'center' });
 }
 
+// Consultants: a payment advice for professional fees (TDS u/s 194J), not a payslip.
+function drawConsultantAdvice(doc, company, run, row) {
+  const { emp, result: x } = row;
+  const c = x.consultancy;
+  companyHeader(doc, company, `Payment Advice — Professional Fees for ${monthLabel(run.month)}`);
+  const left = 40, width = doc.page.width - 80, colW = width / 2, lh = 16;
+  const details = [
+    ['Consultant Code', emp.code], ['Name', emp.name],
+    ['PAN', emp.pan && emp.pan.toUpperCase()], ['GSTIN', emp.gstin],
+    ['Engagement from', fmtDate(emp.doj)], ['Engagement to', emp.exitDate && fmtDate(emp.exitDate)],
+    ['Bank', emp.bankName], ['Bank A/c No.', emp.bankAccount],
+    ['IFSC', emp.bankIfsc && emp.bankIfsc.toUpperCase()], ['Email', emp.email],
+    ['Nature of service', c.type === 'technical' ? 'Technical services — Sec 194J(a)' : 'Professional services — Sec 194J(b)'], ['Days on contract', `${x.paidDays} / ${x.daysInMonth}`]
+  ].filter(([, v]) => v);
+  doc.fontSize(8.5);
+  let y = doc.y;
+  details.forEach(([k, v], i) => {
+    if (i % 2 === 0 && i) y += 13;
+    const cx = left + (i % 2) * colW;
+    doc.font('Helvetica').fillColor('#555').text(k, cx, y, { width: 92, height: 11, ellipsis: true });
+    doc.font('Helvetica-Bold').fillColor('#111').text(String(v), cx + 92, y, { width: colW - 96, height: 11, ellipsis: true });
+  });
+  y += 24;
+  const band = (label, amount, { bold, shade, size = 9 } = {}) => {
+    if (shade) doc.rect(left, y, width, lh).fill(shade);
+    doc.fillColor('#111').font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(size);
+    doc.text(label, left + 6, y + 4, { width: width - 130 });
+    doc.text(amount === null ? '' : inr(amount), left + width - 120, y + 4, { width: 114, align: 'right' });
+    y += lh;
+  };
+  const top = y;
+  band('Particulars', null, { bold: true, shade: '#eef1f6' });
+  doc.font('Helvetica-Bold').text('Amount (Rs)', left + width - 120, top + 4, { width: 114, align: 'right' });
+  band('Professional fee', c.fee);
+  if (c.extraFee) band('Additional fee for the month', c.extraFee);
+  if (x.gst) band(`GST @ ${x.gstPercent}%`, x.gst);
+  band('Total fee' + (x.gst ? ' (incl. GST)' : ''), c.fee + c.extraFee + x.gst, { bold: true, shade: '#f6f7f9' });
+  const ded = [
+    [`TDS u/s 194J @ ${c.rate}%${c.lowerRate ? ' (lower-deduction certificate)' : ''} on Rs ${inr(c.base)}`, x.tds],
+    ['Loan / advance recovery', x.deductions.loan],
+    ...(x.recurringLines || []).map((d) => [d.label, d.amount]),
+    ['Other deductions', x.deductions.other]
+  ].filter(([, v]) => v);
+  for (const [k, v] of ded) band(`Less: ${k}`, -v);
+  const reimb = x.earnings.reimbursement || 0;
+  band('Net fee payable', c.fee + c.extraFee + x.gst - x.totalDeductions, { bold: true, shade: '#f6f7f9' });
+  if (reimb) {
+    const items = row.claims && row.claims.length ? row.claims : [{ label: 'Expense reimbursement', amount: reimb }];
+    band('Add: Reimbursements (actual expenses)', null, { bold: true });
+    for (const it of items) band(`   ${it.label}`, it.amount, { size: 8.5 });
+  }
+  doc.rect(left, top, width, y - top).strokeColor('#bbb').stroke();
+  y += 8;
+  doc.rect(left, y, width, 22).fill('#dfe7f5');
+  doc.fillColor('#111').font('Helvetica-Bold').fontSize(11).text(reimb ? 'TOTAL PAYABLE (Net fee + Reimbursements)' : 'NET PAYABLE', left + 6, y + 6);
+  doc.text(`Rs ${inr(x.net)}`, left + width - 160, y + 6, { width: 154, align: 'right' });
+  y += 26;
+  doc.font('Helvetica').fontSize(8.5).fillColor('#444').text(amountInWords(x.net), left, y);
+  y += 18;
+  doc.fontSize(8).fillColor('#555').text(`TDS is deposited under Section 194J and reported in Form 26Q; it will appear in your Form 26AS / AIS against PAN ${emp.pan ? emp.pan.toUpperCase() : '(not given)'}. ${c.fyBaseBefore ? `Fees credited earlier this financial year: Rs ${inr(c.fyBaseBefore)}; TDS: Rs ${inr(c.fyTdsBefore)}.` : ''} This engagement is on a professional (contract for service) basis; PF, ESI and Professional Tax do not apply.`, left, y, { width });
+  doc.fontSize(7.5).fillColor('#888').text('This is a computer-generated payment advice and does not require a signature.', left, doc.y + 14, { width, align: 'center' });
+}
+
 async function payslipsPdf(company, run, rows, { password } = {}) {
   // Optional password (e.g. PAN or date of birth) so only the employee can open it.
   const doc = new PDFDocument({ size: 'A4', margin: 40, ...(password ? { userPassword: password, ownerPassword: require('crypto').randomBytes(16).toString('hex'), pdfVersion: '1.7', permissions: { printing: 'highResolution', copying: true } } : {}) });
-  rows.forEach((row, i) => { if (i) doc.addPage(); drawPayslip(doc, company, run, row); });
+  rows.forEach((row, i) => { if (i) doc.addPage(); (row.result.kind === 'consultant' ? drawConsultantAdvice : drawPayslip)(doc, company, run, row); });
   if (!rows.length) doc.text('No employees in this run.');
   return collect(doc);
 }

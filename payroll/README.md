@@ -103,6 +103,12 @@ Without `DATABASE_URL`, data is stored as JSON files in `payroll/data/`. The fir
   - Each person gets only their own payslip, optionally password-protected (PAN or date of birth).
   - Progress and results are saved on the payroll.
   - This needs email set up (Brevo, below). The free plan allows 300 emails a day.
+- **Two types of people (Employees → open a person → Type):**
+  - **Employee — salary, TDS u/s 192:** salary structure, PF / ESI / PT / LWF, payslip, TDS in Form 24Q.
+  - **Consultant — professional fees, TDS u/s 194J:** a monthly fee (set only by logins with salary rights; changes are kept in a history), no PF / ESI / PT. TDS is 10% for professional services (194J(b)), 2% for technical services (194J(a)), 20% without a valid PAN, or a lower rate from a Sec 197 certificate. No TDS while the year's fees stay within ₹50,000. Once crossed (or if the monthly fee × 12 is above it), earlier months are caught up. Optional GST (5/12/18%) with GSTIN. Extra fee for a month is typed in the run (Incentive / Bonus). The monthly document is a **Payment Advice**, not a payslip.
+  - The Employees list shows the type and can filter by it. A payroll run shows TDS 192 and TDS 194J separately. Exports: *Consultancy register (194J)*, and the *TDS report* lists both sections with the return (24Q / 26Q). The salary register, PF ECR, ESIC and PT files leave consultants out.
+  - Company Settings has an option to deduct 194J TDS on consultants' reimbursements as well (off by default).
+- **Approved reimbursements are always paid:** every approved claim dated up to the month end is paid with that month's salary or consultancy fee and marked paid when the payroll is finalized. Someone who has already left still gets a row for their approved claims only ("claims only"), with no salary or loan recovery.
 - **Download and send payslips:**
   - In a payroll run, ⬇ next to a name downloads that person's payslip and ✉ emails it to them.
   - *All payslips (one PDF)* opens everyone in one file. *Separate payslips (ZIP)* gives one PDF per employee, named with code and name.

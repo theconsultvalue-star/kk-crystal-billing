@@ -310,6 +310,7 @@ const COMPANY_DEFAULTS = {
   pfIncludeAllowances: false, labourCodeWageRule: false,
   ptState: 'NONE', ptCustomSlabs: '', lwfEmployee: 0, lwfEmployer: 0, lwfMonths: '6,12',
   weeklyOffs: [0], leaveTypes: DEFAULT_LEAVE_TYPES, letterTemplates: {},
+  tds194jOnReimbursement: false,
   salaryTemplate: SalaryCalc.DEFAULT_TEMPLATE, salaryRounding: SalaryCalc.cleanRounding(), ctcIncludesGratuity: false, docCc: '', email: '', phone: '',
   signatory: '', signatoryTitle: 'HR Manager'
 };
@@ -439,7 +440,7 @@ app.use('/api/c/:cid', wrap(async (req, res, next) => {
 }), scoped);
 
 // ---------------------------------------------------------------- employees
-const EMP_BOOL = ['reimbursementAllowed', 'pfApplicable', 'esiApplicable', 'ptApplicable', 'lwfApplicable', 'epsEligible', 'pfOnActual', 'esiContinueCover', 'disabled'];
+const EMP_BOOL = ['feeProrate', 'reimbursementAllowed', 'pfApplicable', 'esiApplicable', 'ptApplicable', 'lwfApplicable', 'epsEligible', 'pfOnActual', 'esiContinueCover', 'disabled'];
 
 const EMP_OPTIONS = {
   maritalStatus: ['Single', 'Married', 'Widowed', 'Divorced', 'Separated'],
@@ -507,6 +508,14 @@ function cleanEmployee(body) {
     e.leaveOpening = lo;
   }
   for (const k of ['vpfPercent', 'taxDeductions', 'reimbursementLimit']) if (k in e) e[k] = Number(e[k]) || 0;
+  // Salaried employee (TDS u/s 192) or consultant on professional fees (TDS u/s 194J).
+  if ('engagementType' in e) e.engagementType = e.engagementType === 'consultant' ? 'consultant' : 'employee';
+  if ('tds194jType' in e) e.tds194jType = engine.TDS_194J[e.tds194jType] ? e.tds194jType : 'professional';
+  if ('gstPercent' in e) { e.gstPercent = Number(e.gstPercent) || 0; if (![0, 5, 12, 18, 28].includes(e.gstPercent)) throw bad('GST rate must be 0, 5, 12, 18 or 28%.'); }
+  if ('gstin' in e) { e.gstin = String(e.gstin || '').trim().toUpperCase(); if (e.gstin && !/^\d{2}[A-Z]{5}\d{4}[A-Z][A-Z\d]Z[A-Z\d]$/.test(e.gstin)) throw bad('GSTIN looks wrong (15 characters, e.g. 29ABCDE1234F1Z5).'); }
+  // Lower-deduction certificate (Sec 197): blank = normal rate.
+  if ('lowerTdsRate' in e) e.lowerTdsRate = e.lowerTdsRate === '' || e.lowerTdsRate === null || e.lowerTdsRate === undefined ? '' : Math.min(30, Math.max(0, Number(e.lowerTdsRate) || 0));
+  if ('monthlyFee' in e) e.monthlyFee = Math.max(0, Math.round(Number(e.monthlyFee) || 0));
   // Blank = use the estimate; a number (even 0) = deduct that TDS every month.
   if ('tdsMonthly' in e) e.tdsMonthly = e.tdsMonthly === '' || e.tdsMonthly === null || e.tdsMonthly === undefined ? '' : Math.max(0, Math.round(Number(e.tdsMonthly) || 0));
   if ('recurringDeductions' in e) {
@@ -518,7 +527,7 @@ function cleanEmployee(body) {
     if (noName) throw bad('Give each fixed monthly deduction a name (e.g. Health insurance).');
   }
   if (e.permanentSameAsCurrent) e.permanentAddress = e.address ?? e.permanentAddress;
-  delete e.permanentSameAsCurrent;
+  delete e.permanentSameAsCurrent; delete e.feeEffectiveFrom; delete e.feeHistory;
   for (const k of ['fatherName', 'motherName', 'spouseName', 'address', 'permanentAddress']) if (k in e) e[k] = String(e[k] ?? '').trim();
   if ('category' in e) e.category = CATEGORY_ALIASES[String(e.category || '').trim().toLowerCase()] || pickOption(EMP_OPTIONS.category, e.category);
   for (const k of ['maritalStatus', 'religion']) if (k in e) e[k] = pickOption(EMP_OPTIONS[k], e[k]);
@@ -544,9 +553,20 @@ scoped.get('/employees', wrap(async (req, res) => {
   res.json((await store.list('employees', (e) => e.companyId === req.company.id)).map(applyCurrentSalary));
 }));
 
+// The consultant's fee is pay: only logins with salary rights may set it, and
+// each change is kept in a history.
+function applyFeeChange(req, cur, next) {
+  const before = Number((cur || {}).monthlyFee) || 0;
+  if (!('monthlyFee' in (req.body || {})) || next.monthlyFee === before) { next.monthlyFee = before || next.monthlyFee || 0; return; }
+  if (!auth.canEditSalary(req.user)) throw forbidden('Only logins with salary rights can set or change a consultant\'s fee.');
+  next.feeHistory = [...((cur || {}).feeHistory || []), { fee: next.monthlyFee, from: req.body.feeEffectiveFrom && DATE_RE.test(req.body.feeEffectiveFrom) ? req.body.feeEffectiveFrom : today(), by: req.user.name, at: store.now() }];
+  audit(req, `consultancy fee of ${next.name} (${next.code}) set to ₹${next.monthlyFee}/month`);
+}
+
 scoped.post('/employees', wrap(async (req, res) => {
   const e = { ...EMP_DEFAULTS, ...cleanEmployee(req.body || {}), companyId: req.company.id };
   await validateEmployee(req.company.id, e);
+  applyFeeChange(req, null, e);
   const setup = (req.body || {}).salarySetup;
   if (setup && (Number(setup.total) || setup.mode === 'manual')) {
     if (!auth.canEditSalary(req.user)) throw forbidden('Your login cannot set salaries. Save the employee without salary; someone with salary rights will set it.');
@@ -678,6 +698,7 @@ scoped.put('/employees/:id', wrap(async (req, res) => {
   if (!cur || cur.companyId !== req.company.id) throw notFound();
   const next = { ...cur, ...cleanEmployee(req.body || {}) };
   await validateEmployee(req.company.id, next, cur.id);
+  applyFeeChange(req, cur, next);
   res.json(await store.update('employees', cur.id, next));
 }));
 
@@ -1235,12 +1256,14 @@ scoped.delete('/my/claims/:id', wrap(async (req, res) => {
 
 // ---------------------------------------------------------------- payroll runs
 function sumTotals(rows) {
-  const t = { employees: rows.length, gross: 0, net: 0, deductions: 0, pfEmployee: 0, vpf: 0, esiEmployee: 0, pt: 0, lwfEmployee: 0, tds: 0, loan: 0, gratuity: 0, recurring: 0, other: 0, epfWages: 0, eps: 0, employerEpf: 0, edli: 0, esiEmployer: 0, lwfEmployer: 0, employerCost: 0 };
+  const t = { employees: rows.length, gross: 0, net: 0, deductions: 0, pfEmployee: 0, vpf: 0, esiEmployee: 0, pt: 0, lwfEmployee: 0, tds: 0, tds192: 0, tds194j: 0, gst: 0, consultants: 0, reimbursement: 0, loan: 0, gratuity: 0, recurring: 0, other: 0, epfWages: 0, eps: 0, employerEpf: 0, edli: 0, esiEmployer: 0, lwfEmployer: 0, employerCost: 0 };
   for (const { result: x } of rows) {
     t.gross += x.gross; t.net += x.net; t.deductions += x.totalDeductions;
     t.pfEmployee += x.deductions.pf; t.vpf += x.deductions.vpf; t.esiEmployee += x.deductions.esi; t.pt += x.deductions.pt;
     t.lwfEmployee += x.deductions.lwf; t.tds += x.deductions.tds; t.loan += x.deductions.loan; t.other += x.deductions.other;
     t.gratuity += x.deductions.gratuity || 0; t.recurring += x.deductions.recurring || 0;
+    if (x.kind === 'consultant') { t.tds194j += x.tds; t.gst += x.gst || 0; t.consultants += 1; } else t.tds192 += x.deductions.tds;
+    t.reimbursement += x.earnings.reimbursement || 0;
     t.epfWages += x.pf.epfWages; t.eps += x.pf.eps; t.employerEpf += x.pf.employerEpf; t.edli += x.pf.edli;
     t.esiEmployer += x.esi.employer; t.lwfEmployer += x.lwf.employer; t.employerCost += x.employerCost;
   }
@@ -1251,12 +1274,14 @@ function sumTotals(rows) {
 // those no longer on rolls, refreshes auto LOP (from approved unpaid leave)
 // and auto loan EMIs unless the user has overridden them.
 async function recomputeRun(run, company) {
-  const employees = await store.list('employees', (e) => e.companyId === company.id && engine.isOnRolls(e, run.month));
+  const monthEndIso = engine.monthEnd(run.month);
+  const claims = await store.list('claims', (c) => c.companyId === company.id && c.status === 'approved' && (c.expenseDate || '') <= monthEndIso);
+  // Everyone on the rolls, plus anyone (e.g. already left) with approved claims to pay.
+  const withClaims = new Set(claims.map((c) => c.employeeId));
+  const employees = await store.list('employees', (e) => e.companyId === company.id && (engine.isOnRolls(e, run.month) || withClaims.has(e.id)));
   const holidays = await store.list('holidays', (h) => h.companyId === company.id);
   const leaves = await store.list('leaves', (l) => l.companyId === company.id && l.status === 'approved');
   const loans = await store.list('loans', (l) => l.companyId === company.id);
-  const monthEndIso = engine.monthEnd(run.month);
-  const claims = await store.list('claims', (c) => c.companyId === company.id && c.status === 'approved' && (c.expenseDate || '') <= monthEndIso);
   const unpaid = new Set(leaveTypesOf(company).filter((t) => !t.paid).map((t) => t.code));
   const from = engine.monthStart(run.month), to = engine.monthEnd(run.month);
   const prevRows = new Map((run.rows || []).map((r) => [r.employeeId, r]));
@@ -1273,7 +1298,9 @@ async function recomputeRun(run, company) {
         input.lopDays = leaves.filter((l) => l.employeeId === emp.id && unpaid.has(l.type))
           .reduce((s, l) => s + leaveDaysBetween(l, company, holidays, from, to), 0);
       }
-      if (!input.loanManual) {
+      const onRolls = engine.isOnRolls(emp, run.month);
+      if (!input.loanManual && !onRolls) input.loanRecovery = 0; // only claims are paid to someone not on the rolls
+      else if (!input.loanManual) {
         input.loanRecovery = loans
           .filter((l) => l.employeeId === emp.id && l.startMonth <= run.month)
           .reduce((s, l) => s + Math.max(0, Math.min(l.emi, l.amount - loanRecovered(l, run.id))), 0);
@@ -1291,7 +1318,20 @@ async function recomputeRun(run, company) {
           input.arrearsAuto = true;
         } else if (input.arrearsAuto) { input.arrears = 0; input.arrearsOther = 0; delete input.arrearsAuto; }
       }
-      return { employeeId: emp.id, input, emp, claimIds, arrearsDetail, result: engine.computeEmployeePay(emp, company, run.month, input, limits) };
+      // Consultants: fees and TDS already paid this financial year (194J threshold).
+      let fy;
+      if (engine.isConsultant(emp)) {
+        fy = { base: 0, tds: 0 };
+        const fyFrom = engine.fyStart(run.month);
+        for (const F of finalized) {
+          if (F.month < fyFrom || F.month >= run.month) continue;
+          const r = F.rows.find((x) => x.employeeId === emp.id);
+          if (r && r.result.kind === 'consultant') { fy.base += r.result.consultancy.base; fy.tds += r.result.tds; }
+        }
+      }
+      const result = engine.computeEmployeePay(emp, company, run.month, input, limits, fy);
+      if (!onRolls) result.warnings.unshift('Not on the rolls this month — only approved reimbursements are paid.');
+      return { employeeId: emp.id, input, emp, claimIds, arrearsDetail, offRolls: !onRolls || undefined, result };
     });
   return { ...run, rows, limits, totals: sumTotals(rows), challan: engine.pfChallan(rows, limits), esiSummary: engine.esiSummary(rows) };
 }
@@ -1436,6 +1476,7 @@ const EXPORTS = {
   'ecr.txt': ['text/plain', (run) => reports.buildEcr(run), 'ECR'],
   'esic.csv': ['text/csv', (run) => reports.buildEsicCsv(run), 'ESIC'],
   'register.csv': ['text/csv', (run) => reports.buildRegisterCsv(run), 'Salary_Register'],
+  'consultants.csv': ['text/csv', (run) => reports.buildConsultantCsv(run), 'Consultancy_Register'],
   'bank.csv': ['text/csv', (run, c) => reports.buildBankCsv(run, c), 'Bank_Transfer'],
   'pt.csv': ['text/csv', (run) => reports.buildPtCsv(run), 'Professional_Tax'],
   'tds.csv': ['text/csv', (run) => reports.buildTdsCsv(run), 'TDS']
@@ -1455,7 +1496,7 @@ const pickRows = (run, q) => {
   const ids = new Set(String(q.employee).split(','));
   return run.rows.filter((r) => ids.has(r.employeeId));
 };
-const payslipName = (emp, month) => `Payslip_${emp.code}_${String(emp.name || '').replace(/[^A-Za-z0-9]+/g, '_')}_${month}.pdf`;
+const payslipName = (emp, month) => `${engine.isConsultant(emp) ? 'Payment_Advice' : 'Payslip'}_${emp.code}_${String(emp.name || '').replace(/[^A-Za-z0-9]+/g, '_')}_${month}.pdf`;
 
 scoped.get('/runs/:rid/payslips.pdf', wrap(async (req, res) => {
   const run = await runForExport(req);
@@ -1620,11 +1661,11 @@ scoped.post('/runs/:rid/payslip-email', wrap(async (req, res) => {
         const [withClaims] = await payslipRows(company, run, [row]);
         const pw = PAYSLIP_PASSWORDS[password].of ? PAYSLIP_PASSWORDS[password].of(emp) : null;
         const buffer = await pdf.payslipsPdf(company, run, [withClaims], { password: pw });
-        const text = `${message ? `${message.replace(/\{name\}/g, emp.name)}\n\n` : `Dear ${emp.name},\n\nPlease find attached your payslip for ${month}.\n\n`}` +
+        const text = `${message ? `${message.replace(/\{name\}/g, emp.name)}\n\n` : `Dear ${emp.name},\n\nPlease find attached your ${engine.isConsultant(emp) ? 'payment advice (professional fees)' : 'payslip'} for ${month}.\n\n`}` +
           (pw ? `The PDF is protected: open it with ${password === 'pan' ? 'your PAN in capital letters' : 'your date of birth as DDMMYYYY'}.\n\n` : '') +
           `Regards,\n${company.signatory || 'HR'}\n${company.name}`;
         await docs.sendEmail({ to: t.email, toName: emp.name, replyTo: company.email || undefined, subject, text,
-          attachments: [{ name: `Payslip_${emp.code}_${run.month}.pdf`, buffer }] });
+          attachments: [{ name: `${engine.isConsultant(emp) ? 'Payment_Advice' : 'Payslip'}_${emp.code}_${run.month}.pdf`, buffer }] });
         result = { ok: true, at: store.now(), to: t.email, by: state.by };
         state.sent++;
       } catch (err) {

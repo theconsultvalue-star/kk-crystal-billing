@@ -1,5 +1,7 @@
 // Statutory and payroll export files built from a computed payroll run.
 const { FIXED_COMPONENTS, VARIABLE_EARNINGS, PT_STATES } = require('./engine');
+const isFee = (r) => r.result.kind === 'consultant';
+const salaried = (run) => run.rows.filter((r) => !isFee(r));
 
 function csvCell(v) {
   const s = v === null || v === undefined ? '' : String(v);
@@ -15,7 +17,7 @@ const ecrName = (s) => String(s || '').toUpperCase().replace(/[^A-Z .]/g, ' ').r
 
 /** EPFO ECR 2.0 text file (one member per line, #~# separated). */
 function buildEcr(run) {
-  const lines = run.rows
+  const lines = salaried(run)
     .filter((r) => r.result.pf.applicable)
     .map((r) => {
       const p = r.result.pf;
@@ -37,7 +39,7 @@ function fmtDmy(iso) {
 function buildEsicCsv(run) {
   const monthEnd = `${run.month}-31`;
   const monthStart = `${run.month}-01`;
-  const rows = run.rows
+  const rows = salaried(run)
     .filter((r) => r.result.esi.applicable || (r.emp.esiApplicable && r.emp.esiNumber))
     .map((r) => {
       const left = r.emp.exitDate && r.emp.exitDate >= monthStart && r.emp.exitDate <= monthEnd;
@@ -60,7 +62,8 @@ function buildRegisterCsv(run) {
     'PF (EE)', 'VPF', 'ESI (EE)', 'Prof. Tax', 'LWF (EE)', 'TDS', 'Loan/Advance', 'Gratuity (recovered)', 'Fixed Deductions', 'Other Ded.', 'Total Deductions', 'Net Pay',
     'EPF Wages', 'EPS (ER)', 'EPF Diff (ER)', 'EDLI (ER)', 'ESI (ER)', 'LWF (ER)', 'Cost to Company'
   ];
-  const rows = run.rows.map((r) => {
+  const list = salaried(run);
+  const rows = list.map((r) => {
     const x = r.result;
     return [
       r.emp.code, r.emp.name, r.emp.department, r.emp.designation, r.emp.uan, r.emp.esiNumber, r.emp.pan,
@@ -71,7 +74,14 @@ function buildRegisterCsv(run) {
       x.pf.epfWages, x.pf.eps, x.pf.employerEpf, x.pf.edli, x.esi.employer, x.lwf.employer, x.employerCost
     ];
   });
-  const t = run.totals;
+  const sum = (f) => list.reduce((a, r) => a + (Number(f(r.result)) || 0), 0);
+  const t = {
+    gross: sum((x) => x.gross), pfEmployee: sum((x) => x.deductions.pf), vpf: sum((x) => x.deductions.vpf), esiEmployee: sum((x) => x.deductions.esi),
+    pt: sum((x) => x.deductions.pt), lwfEmployee: sum((x) => x.deductions.lwf), tds: sum((x) => x.deductions.tds), loan: sum((x) => x.deductions.loan),
+    gratuity: sum((x) => x.deductions.gratuity), recurring: sum((x) => x.deductions.recurring), other: sum((x) => x.deductions.other),
+    deductions: sum((x) => x.totalDeductions), net: sum((x) => x.net), epfWages: sum((x) => x.pf.epfWages), eps: sum((x) => x.pf.eps),
+    employerEpf: sum((x) => x.pf.employerEpf), edli: sum((x) => x.pf.edli), esiEmployer: sum((x) => x.esi.employer), lwfEmployer: sum((x) => x.lwf.employer), employerCost: sum((x) => x.employerCost)
+  };
   rows.push(['TOTAL', '', '', '', '', '', '', '', '', '', ...FIXED_COMPONENTS.map(() => ''), ...VARIABLE_EARNINGS.map(() => ''),
     t.gross, t.pfEmployee, t.vpf, t.esiEmployee, t.pt, t.lwfEmployee, t.tds, t.loan, t.gratuity || 0, t.recurring || 0, t.other, t.deductions, t.net,
     t.epfWages, t.eps, t.employerEpf, t.edli, t.esiEmployer, t.lwfEmployer, t.employerCost]);
@@ -81,22 +91,42 @@ function buildRegisterCsv(run) {
 function buildBankCsv(run, company) {
   const rows = run.rows
     .filter((r) => r.result.net > 0)
-    .map((r) => [r.emp.code, r.emp.name, r.emp.bankAccount, (r.emp.bankIfsc || '').toUpperCase(), r.emp.bankName, r.result.net.toFixed(2), `SALARY ${run.month} ${company.name}`.slice(0, 30)]);
+    .map((r) => [r.emp.code, r.emp.name, r.emp.bankAccount, (r.emp.bankIfsc || '').toUpperCase(), r.emp.bankName, r.result.net.toFixed(2), `${isFee(r) ? 'FEES' : r.offRolls ? 'REIMB' : 'SALARY'} ${run.month} ${company.name}`.slice(0, 30)]);
   return toCsv(['Emp Code', 'Beneficiary Name', 'Account Number', 'IFSC', 'Bank', 'Amount', 'Narration'], rows);
 }
 
 function buildPtCsv(run) {
-  const rows = run.rows
+  const rows = salaried(run)
     .filter((r) => r.result.pt > 0)
     .map((r) => [r.emp.code, r.emp.name, (PT_STATES[r.result.ptState] || {}).label || r.result.ptState, r.result.gross, r.result.pt]);
   return toCsv(['Emp Code', 'Name', 'State', 'Gross', 'Professional Tax'], rows);
 }
 
+// Salary TDS (Sec 192, Form 24Q) and consultants' TDS (Sec 194J, Form 26Q) in one list.
 function buildTdsCsv(run) {
   const rows = run.rows
     .filter((r) => r.result.tds > 0)
-    .map((r) => [r.emp.code, r.emp.name, (r.emp.pan || '').toUpperCase(), r.emp.taxRegime || 'new', r.result.gross, r.result.tds]);
-  return toCsv(['Emp Code', 'Name', 'PAN', 'Regime', 'Gross Salary', 'TDS Deducted'], rows);
+    .sort((a, b) => (isFee(a) ? 1 : 0) - (isFee(b) ? 1 : 0))
+    .map((r) => {
+      const x = r.result;
+      return isFee(r)
+        ? [r.emp.code, r.emp.name, (r.emp.pan || '').toUpperCase(), '194J', '26Q', x.consultancy.type === 'technical' ? '194J(a) technical' : '194J(b) professional', x.consultancy.base, `${x.consultancy.rate}%`, x.tds]
+        : [r.emp.code, r.emp.name, (r.emp.pan || '').toUpperCase(), '192', '24Q', `Salary — ${r.emp.taxRegime === 'old' ? 'old' : 'new'} regime`, x.gross - (x.earnings.reimbursement || 0), '', x.tds];
+    });
+  return toCsv(['Code', 'Name', 'PAN', 'Section', 'Return', 'Nature', 'Amount Paid / Credited', 'Rate', 'TDS Deducted'], rows);
 }
 
-module.exports = { toCsv, buildEcr, buildEsicCsv, buildRegisterCsv, buildBankCsv, buildPtCsv, buildTdsCsv };
+/** Consultants paid this month: fee, GST, TDS u/s 194J, reimbursements, net. */
+function buildConsultantCsv(run) {
+  const list = run.rows.filter(isFee);
+  const rows = list.map((r) => {
+    const x = r.result, c = x.consultancy;
+    return [r.emp.code, r.emp.name, (r.emp.pan || '').toUpperCase(), r.emp.gstin || '', c.type === 'technical' ? '194J(a)' : '194J(b)',
+      c.fee, c.extraFee, x.gstPercent ? `${x.gstPercent}%` : '', x.gst, c.base, `${c.rate}%`, x.tds, x.earnings.reimbursement, x.deductions.loan + x.deductions.recurring + x.deductions.other, x.net];
+  });
+  const t = (i) => rows.reduce((a, r) => a + (Number(r[i]) || 0), 0);
+  if (rows.length) rows.push(['TOTAL', '', '', '', '', t(5), t(6), '', t(8), t(9), '', t(11), t(12), t(13), t(14)]);
+  return toCsv(['Code', 'Name', 'PAN', 'GSTIN', 'Section', 'Professional Fee', 'Additional Fee', 'GST %', 'GST', 'TDS Base', 'TDS Rate', 'TDS 194J', 'Reimbursements', 'Other Deductions', 'Net Payable'], rows);
+}
+
+module.exports = { toCsv, buildEcr, buildEsicCsv, buildRegisterCsv, buildBankCsv, buildPtCsv, buildTdsCsv, buildConsultantCsv };

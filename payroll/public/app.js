@@ -154,6 +154,7 @@ function table(cols, rows, { onRow, empty = 'Nothing here yet.', foot } = {}) {
 
 const pageHead = (title, sub, ...tools) => h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, title), sub && h('div', { class: 'sub' }, sub)), h('div', { class: 'toolbar' }, tools));
 const empOptions = (list = state.employees, blank) => [...(blank ? [{ value: '', label: blank }] : []), ...list.map((e) => ({ value: e.id, label: `${e.name} (${e.code})${e.exitDate ? ' — exited' : ''}` }))];
+const isConsultantEmp = (e) => !!e && e.engagementType === 'consultant';
 const isActive = (e) => !e.exitDate || e.exitDate >= todayIso();
 const monthlyGross = (e) => state.meta.fixedComponents.reduce((s, c) => s + (Number((e.salary || {})[c.key]) || 0), 0);
 
@@ -266,6 +267,7 @@ PAGES.company = async () => {
     { key: 'lwfEmployee', label: 'LWF — employee (₹)', type: 'number' },
     { key: 'lwfEmployer', label: 'LWF — employer (₹)', type: 'number' },
     { key: 'lwfMonths', label: 'LWF deduction months', placeholder: '6,12', help: 'Month numbers, e.g. 6,12 for June & December.' },
+    { key: 'tds194jOnReimbursement', label: 'Consultants: deduct 194J TDS on reimbursements too', type: 'checkbox', help: 'Off = TDS only on the fee, reimbursements of actual bills paid in full. CBDT Circular 715 treats reimbursements as part of fees — tick if your tax advisor prefers that.' },
     { key: 'signatory', label: 'Signatory name (letters)' },
     { key: 'signatoryTitle', label: 'Signatory title' }
   ], c);
@@ -416,6 +418,22 @@ function employeeModal(emp) {
     const sync = () => { if (same.checked) perm.value = cur.value; perm.disabled = same.checked; };
     same.addEventListener('change', sync); cur.addEventListener('input', sync); sync();
   }
+  const engagement = form([
+    { key: 'engagementType', label: 'Type of person', type: 'select', wide: true, options: [
+      { value: 'employee', label: 'Employee — paid salary (TDS u/s 192, PF / ESI / PT apply)' },
+      { value: 'consultant', label: 'Consultant — paid professional fees (TDS u/s 194J, no PF / ESI / PT)' }] }
+  ], { engagementType: emp.engagementType || 'employee' });
+  const consultant = form([
+    { key: 'monthlyFee', label: 'Monthly professional fee (₹)', type: 'number', min: 0, help: canSalary() ? 'Before GST. Changes are kept in a history.' : 'Only logins with salary rights can change the fee.' },
+    { key: 'tds194jType', label: 'Nature of service (TDS rate)', type: 'select', options: [
+      { value: 'professional', label: 'Professional services — 194J(b), 10%' },
+      { value: 'technical', label: 'Technical services / call centre — 194J(a), 2%' }] },
+    { key: 'lowerTdsRate', label: 'Lower TDS rate % (Sec 197 certificate)', type: 'number', min: 0, blankAs: '', help: 'Leave blank unless the consultant has given a lower-deduction certificate.' },
+    { key: 'gstPercent', label: 'GST charged by the consultant', type: 'select', options: [{ value: '0', label: 'Not registered / no GST' }, { value: '18', label: '18%' }, { value: '12', label: '12%' }, { value: '5', label: '5%' }] },
+    { key: 'gstin', label: "Consultant's GSTIN" },
+    { key: 'feeProrate', label: 'Reduce the fee for part months / days absent', type: 'checkbox', help: 'Untick to pay the full monthly fee for any month the contract is running.' }
+  ], { ...emp, monthlyFee: emp.monthlyFee || '', tds194jType: emp.tds194jType || 'professional', lowerTdsRate: emp.lowerTdsRate ?? '', gstPercent: String(emp.gstPercent || 0), feeProrate: emp.feeProrate !== false });
+  if (!canSalary()) consultant.inputs.find((x) => x.s.key === 'monthlyFee').input.disabled = true;
   const job = form([
     { key: 'designation', label: 'Designation' },
     { key: 'department', label: 'Department' },
@@ -516,18 +534,25 @@ function employeeModal(emp) {
   };
   drawNominees();
 
+  const salaryFs = h('fieldset', {}, h('legend', {}, 'Salary structure'), salaryNode);
+  const statutoryFs = h('fieldset', {}, h('legend', {}, 'Statutory (PF / ESI / PT / Tax)'), statutory.node);
+  const consultantFs = h('fieldset', {}, h('legend', {}, 'Consultancy fee & TDS u/s 194J'), consultant.node,
+    h('p', { class: 'help' }, 'TDS is deducted at the rate above (20% if PAN is missing) once the year\'s fees cross ₹50,000, with catch-up for earlier months. Approved reimbursements are paid with the fee. The monthly document is a Payment Advice instead of a payslip.'));
+  const typeSel = engagement.inputs[0].input;
+  const showType = () => { const c = typeSel.value === 'consultant'; salaryFs.hidden = c; statutoryFs.hidden = c; consultantFs.hidden = !c; };
+  typeSel.addEventListener('change', showType); showType();
   const body = h('div', {},
+    h('fieldset', {}, h('legend', {}, 'Type'), engagement.node),
     h('fieldset', {}, h('legend', {}, 'Personal'), personal.node),
     h('fieldset', {}, h('legend', {}, 'Employment'), job.node),
-    h('fieldset', {}, h('legend', {}, 'Salary structure'), salaryNode),
-    h('fieldset', {}, h('legend', {}, 'Statutory (PF / ESI / PT / Tax)'), statutory.node),
+    salaryFs, consultantFs, statutoryFs,
     h('fieldset', {}, h('legend', {}, 'Fixed monthly deductions'), recWrap),
     h('fieldset', {}, h('legend', {}, 'Reimbursements'), reimb.node),
     h('fieldset', {}, h('legend', {}, 'Nominees (PF / ESI / gratuity)'), nomWrap),
     h('fieldset', {}, h('legend', {}, 'Bank'), bank.node),
     h('fieldset', {}, h('legend', {}, 'Leave opening balances (carried forward)'), leaveOpening.node));
 
-  const read = () => ({ ...personal.read(), ...job.read(), ...statutory.read(), ...bank.read(), ...reimb.read(), ...leaveOpening.read(), nominees, recurringDeductions: recurring.map((d) => ({ label: String(d.label || '').trim(), amount: Number(d.amount) || 0 })).filter((d) => d.label || d.amount), ...(newSalary ? { salarySetup: newSalary.read() } : {}) });
+  const read = () => ({ ...engagement.read(), ...(typeSel.value === 'consultant' ? (() => { const v = consultant.read(); if (!canSalary()) delete v.monthlyFee; return v; })() : {}), ...personal.read(), ...job.read(), ...statutory.read(), ...bank.read(), ...reimb.read(), ...leaveOpening.read(), nominees, recurringDeductions: recurring.map((d) => ({ label: String(d.label || '').trim(), amount: Number(d.amount) || 0 })).filter((d) => d.label || d.amount), ...(newSalary ? { salarySetup: newSalary.read() } : {}) });
   modal({
     title: isNew ? 'Add employee' : `${emp.name} (${emp.code})`,
     body,
@@ -538,7 +563,7 @@ function employeeModal(emp) {
       ...(canEdit() ? [{ label: 'Send documents…', onClick: () => { docsModal(emp).catch(fail); return false; }, close: false }] : [])],
     actions: [{ label: isNew ? 'Add employee' : 'Save', cls: 'btn-primary', onClick: async () => {
       const v = read();
-      if (newSalary && v.salarySetup.mode === 'formula' && !Number(v.salarySetup.total)) delete v.salarySetup;
+      if (newSalary && (v.engagementType === 'consultant' || (v.salarySetup.mode === 'formula' && !Number(v.salarySetup.total)))) delete v.salarySetup;
       const saved = isNew ? await capi('POST', '/employees', v) : await capi('PUT', `/employees/${emp.id}`, v);
       toast('Employee saved.'); await render();
       // Offer the joining pack for a new joiner, and the exit pack once an exit date is set.
@@ -569,27 +594,30 @@ function importModal() {
 }
 
 PAGES.employees = async () => {
-  let filter = 'active', q = '';
+  let filter = 'active', q = '', kind = '';
   const listWrap = h('div');
   const draw = () => {
     const rows = state.employees.filter((e) => (filter === 'all' || (filter === 'active') === isActive(e)) &&
+      (!kind || (kind === 'consultant') === isConsultantEmp(e)) &&
       (!q || `${e.name} ${e.code} ${e.department || ''} ${e.designation || ''}`.toLowerCase().includes(q)));
     listWrap.replaceChildren(table([
       { label: 'Code', key: 'code' },
       { label: 'Name', render: (e) => h('strong', {}, e.name) },
       { label: 'Designation', key: 'designation' },
       { label: 'Department', key: 'department' },
+      { label: 'Type', render: (e) => (isConsultantEmp(e) ? pill('pending', 'Consultant · 194J') : pill('open', 'Salaried · 192')) },
       { label: 'Joined', render: (e) => dmy(e.doj) },
-      { label: 'Monthly gross', num: true, render: (e) => num(monthlyGross(e)) },
-      { label: 'PF', render: (e) => (e.pfApplicable ? (e.uan ? pill('approved', 'UAN') : pill('pending', 'no UAN')) : '—') },
-      { label: 'ESI', render: (e) => (e.esiApplicable ? (monthlyGross(e) <= 21000 || e.esiContinueCover ? pill('approved', 'covered') : pill('', 'above limit')) : '—') },
+      { label: 'Monthly pay', num: true, render: (e) => num(isConsultantEmp(e) ? e.monthlyFee || 0 : monthlyGross(e)) },
+      { label: 'PF', render: (e) => (isConsultantEmp(e) ? '—' : e.pfApplicable ? (e.uan ? pill('approved', 'UAN') : pill('pending', 'no UAN')) : '—') },
+      { label: 'ESI', render: (e) => (isConsultantEmp(e) ? '—' : e.esiApplicable ? (monthlyGross(e) <= 21000 || e.esiContinueCover ? pill('approved', 'covered') : pill('', 'above limit')) : '—') },
       { label: 'Status', render: (e) => (isActive(e) ? pill('approved', 'active') : pill('', `exited ${dmy(e.exitDate)}`)) }
     ], rows, { onRow: (e) => employeeModal(e), empty: state.employees.length ? 'No employees match.' : 'No employees yet — add one or import a CSV.' }));
   };
   draw();
   const search = h('input', { placeholder: 'Search name, code, department…', oninput: (e) => { q = e.target.value.toLowerCase(); draw(); } });
   const sel = h('select', { onchange: (e) => { filter = e.target.value; draw(); } }, h('option', { value: 'active' }, 'Active'), h('option', { value: 'exited' }, 'Exited'), h('option', { value: 'all' }, 'All'));
-  return h('div', {}, pageHead('Employees', `${state.employees.filter(isActive).length} active`, search, sel,
+  const kindSel = h('select', { onchange: (e) => { kind = e.target.value; draw(); } }, h('option', { value: '' }, 'Salaried & consultants'), h('option', { value: 'employee' }, 'Salaried (TDS 192)'), h('option', { value: 'consultant' }, 'Consultants (TDS 194J)'));
+  return h('div', {}, pageHead('Employees', `${state.employees.filter(isActive).length} active`, search, sel, kindSel,
     h('a', { class: 'btn', href: curl('/employees/export.csv') }, 'Download employee master'),
     canEdit() && h('button', { onclick: importModal }, 'Import CSV'), canEdit() && h('button', { class: 'btn-primary', onclick: () => employeeModal() }, '+ Add employee')),
   h('div', { class: 'card' }, listWrap));
@@ -623,7 +651,36 @@ const INPUT_COLS = [
   { key: 'loanRecovery', label: 'Loan EMI' }, { key: 'otherDeduction', label: 'Other ded.' }, { key: 'tdsOverride', label: 'TDS' }
 ];
 
+function consultantDetail(run, row) {
+  const x = row.result, c = x.consultancy;
+  const line = (k, v) => [h('div', {}, k), h('div', {}, inr(v))];
+  const reimb = x.earnings.reimbursement || 0;
+  modal({
+    title: `${row.emp.name} — ${monthLabel(run.month)} (consultant)`,
+    body: h('div', {},
+      x.warnings.length ? h('div', { class: 'notice' }, x.warnings.join(' ')) : null,
+      h('p', { class: 'muted' }, `${c.typeLabel} · Days on contract ${x.paidDays}/${x.daysInMonth}`),
+      h('div', { class: 'grid two' },
+        h('div', {}, h('h3', {}, 'Fee'), h('div', { class: 'kv' },
+          line('Professional fee', c.fee), c.extraFee ? line('Additional fee', c.extraFee) : null, x.gst ? line(`GST @ ${x.gstPercent}%`, x.gst) : null,
+          h('div', { class: 'total' }, 'Total fee'), h('div', { class: 'total' }, inr(c.fee + c.extraFee + x.gst)),
+          reimb ? line('Reimbursements', reimb) : null)),
+        h('div', {}, h('h3', {}, 'TDS u/s 194J & deductions'), h('div', { class: 'kv' },
+          line(`TDS @ ${c.rate}% on ₹${num(c.base)}`, x.deductions.tds),
+          line('Fees earlier this financial year', c.fyBaseBefore), line('TDS earlier this financial year', c.fyTdsBefore),
+          x.deductions.loan ? line('Loan / advance', x.deductions.loan) : null,
+          (x.recurringLines || []).map((d) => line(d.label, d.amount)),
+          x.deductions.other ? line('Other', x.deductions.other) : null,
+          h('div', { class: 'total' }, reimb ? 'Total payable (incl. reimbursements)' : 'Net payable'), h('div', { class: 'total' }, inr(x.net)))))),
+    left: canEdit() ? [{ label: '✉ Email this advice', keepReadOnly: true, onClick: () => { payslipEmailModal(run, [row.employeeId]).catch(fail); return false; }, close: false }] : [],
+    actions: [
+      { label: '⬇ Download', keepReadOnly: true, onClick: () => { downloadPayslip(run, [row.employeeId]); return false; }, close: false },
+      { label: 'Open payment advice', cls: 'btn-primary', keepReadOnly: true, onClick: () => { window.open(curl(`/runs/${run.id}/payslips.pdf?employee=${row.employeeId}`), '_blank'); } }]
+  });
+}
+
 function rowDetail(run, row) {
+  if (row.result.kind === 'consultant') return consultantDetail(run, row);
   const x = row.result;
   const line = (k, v) => [h('div', {}, k), h('div', {}, inr(v))];
   const reimb = x.earnings.reimbursement || 0;
@@ -689,7 +746,9 @@ async function runPage(runId) {
   const grid = h('div', { class: 'table-wrap' }, h('table', { class: 'run-grid' },
     h('thead', {}, h('tr', {}, h('th', {}, 'Employee'), h('th', { class: 'num' }, 'Paid days'), INPUT_COLS.map((c) => h('th', { class: 'num' }, c.label)), ['Gross', 'PF', 'ESI', 'PT', 'TDS', 'Deductions', 'Net pay'].map((x) => h('th', { class: 'num' }, x)), h('th', {}, ''))),
     h('tbody', {}, run.rows.map((row) => h('tr', {},
-      h('td', {}, h('button', { class: 'linklike', onclick: () => rowDetail(run, row) }, row.emp.name), h('div', { class: 'help', style: 'white-space:nowrap' }, row.emp.code, ' ', row.result.warnings.length ? h('span', { class: 'warn-icon', title: row.result.warnings.join('\n') }, '⚠') : '', ' ',
+      h('td', {}, h('button', { class: 'linklike', onclick: () => rowDetail(run, row) }, row.emp.name), h('div', { class: 'help', style: 'white-space:nowrap' }, row.emp.code, ' ',
+        row.result.kind === 'consultant' ? h('span', { class: 'pill pending', title: 'Consultant — TDS u/s 194J' }, '194J') : null,
+        row.offRolls ? h('span', { class: 'pill', title: 'Not on the rolls this month — only reimbursements are paid' }, 'claims only') : null, ' ', row.result.warnings.length ? h('span', { class: 'warn-icon', title: row.result.warnings.join('\n') }, '⚠') : '', ' ',
         h('button', { class: 'btn-sm', title: 'Download payslip', onclick: () => downloadPayslip(run, [row.employeeId]) }, '⬇'),
         canEdit() ? [' ', h('button', { class: 'btn-sm', title: row.emp.email ? `Email payslip to ${row.emp.email}` : 'No email in employee details', onclick: () => payslipEmailModal(run, [row.employeeId]).catch(fail) }, '✉')] : null)),
       h('td', { class: 'num' }, `${row.result.paidDays}/${row.result.daysInMonth}`),
@@ -715,13 +774,15 @@ async function runPage(runId) {
     pageHead(`Payroll — ${monthLabel(run.month)}`, h('span', {}, pill(run.status), ' ', run.status !== 'draft' ? `Finalized ${dmy((run.finalizedAt || '').slice(0, 10))}` : !canEdit() ? 'Draft — still being prepared, figures may change.' : 'Draft — figures refresh from employee master, approved leave and loans each time you open it.'),
       h('button', { onclick: () => go('#/payroll') }, '← All runs'), ...actions),
     h('div', { class: 'tiles' },
-      [['Gross', T.gross], ['Net pay', T.net], ['PF challan', run.challan.total], ['ESI challan', run.esiSummary.total], ['Prof. Tax', T.pt], ['TDS', T.tds], ['Cost to company', T.employerCost]]
+      [['Gross', T.gross], ['Net pay', T.net], ['PF challan', run.challan.total], ['ESI challan', run.esiSummary.total], ['Prof. Tax', T.pt],
+        ...(T.tds194j || T.consultants ? [['TDS 192 (salary)', T.tds192 ?? T.tds], ['TDS 194J (consultants)', T.tds194j]] : [['TDS', T.tds]]),
+        ...(T.reimbursement ? [['Reimbursements', T.reimbursement]] : []), ['Cost to company', T.employerCost]]
         .map(([k, v]) => h('div', { class: 'tile' }, h('div', { class: 'k' }, k), h('div', { class: 'v' }, inr(v))))),
     h('div', { class: 'card' }, h('div', { class: 'toolbar', style: 'margin-bottom:12px' },
       h('a', { class: 'btn btn-sm', target: '_blank', href: curl(`/runs/${run.id}/payslips.pdf`) }, '📄 All payslips (one PDF)'),
       h('button', { class: 'btn-sm', title: 'One PDF file per employee, in a ZIP', onclick: () => downloadPayslip(run, null, true) }, '⬇ Separate payslips (ZIP)'),
       canEdit() ? h('button', { class: 'btn-sm', onclick: () => payslipEmailModal(run).catch(fail) }, '✉ Email payslips to employees') : null,
-      dl('register.csv', 'Salary register'), dl('bank.csv', 'Bank transfer sheet'), dl('ecr.txt', 'PF ECR file'), dl('esic.csv', 'ESIC upload'), dl('pt.csv', 'PT report'), dl('tds.csv', 'TDS report')),
+      dl('register.csv', 'Salary register'), T.consultants ? dl('consultants.csv', 'Consultancy register (194J)') : null, dl('bank.csv', 'Bank transfer sheet'), dl('ecr.txt', 'PF ECR file'), dl('esic.csv', 'ESIC upload'), dl('pt.csv', 'PT report'), dl('tds.csv', T.consultants ? 'TDS report (192 & 194J)' : 'TDS report')),
     grid,
     h('p', { class: 'help' }, 'Click an employee for the full breakdown and their payslip; ⬇ downloads one payslip and ✉ emails it to that employee. LOP and Loan EMI fill automatically from approved unpaid leave and active loans; TDS shows the new/old-regime estimate as a placeholder — type a figure to override.')));
 }

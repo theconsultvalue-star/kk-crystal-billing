@@ -243,6 +243,90 @@ function payFactor(basis, paidDays, dim) {
   return Math.max(0, Math.min(1, paidDays / dim));
 }
 
+// ---- Consultants (professional fees, TDS u/s 194J) ----
+// Rates in percent. 194J(a) technical services 2%; 194J(b) professional
+// services 10%; 20% without a valid PAN (Sec 206AA). No TDS while the
+// year's fees to the person stay within ₹50,000 (Finance Act 2025).
+const TDS_194J = {
+  professional: { label: 'Professional services — 194J(b), 10%', rate: 10 },
+  technical: { label: 'Technical services / call centre — 194J(a), 2%', rate: 2 },
+  noPanRate: 20,
+  threshold: 50000
+};
+const isConsultant = (emp) => emp && emp.engagementType === 'consultant';
+const validPan = (pan) => /^[A-Z]{5}\d{4}[A-Z]$/.test(String(pan || '').toUpperCase());
+
+/** Financial year (Apr–Mar) of a 'YYYY-MM' month, as its first month. */
+function fyStart(month) {
+  const [y, m] = month.split('-').map(Number);
+  return `${m >= 4 ? y : y - 1}-04`;
+}
+
+/**
+ * A consultant's monthly payout. `fy` = { base, tds } already paid in this
+ * financial year before this month (for the ₹50,000 threshold and catch-up).
+ */
+function computeConsultantPay(emp, company, month, input = {}, fy = {}) {
+  const dim = daysInMonth(month);
+  const onRolls = employedDays(emp, month);
+  const lopDays = Math.max(0, Math.min(onRolls, num(input.lopDays)));
+  const paidDays = Math.max(0, onRolls - lopDays);
+  const factor = emp.feeProrate === false ? (paidDays > 0 ? 1 : 0) : payFactor(company.payDaysBasis || 'calendar', paidDays, dim);
+
+  const earnings = {};
+  for (const c of FIXED_COMPONENTS) earnings[c.key] = 0;
+  for (const v of VARIABLE_EARNINGS) earnings[v.key] = 0;
+  const fee = r0(num(emp.monthlyFee) * factor);
+  earnings.fee = fee;
+  // Extra fee for the month (typed in the run as incentive / bonus / arrears / overtime).
+  earnings.extraFee = r0(input.incentive) + r0(input.bonus) + r0(input.arrears) + r0(input.arrearsOther) + r0(input.overtime);
+  earnings.reimbursement = r0(input.reimbursement);
+  const gross = fee + earnings.extraFee + earnings.reimbursement;
+
+  const kind = TDS_194J[emp.tds194jType] ? emp.tds194jType : 'professional';
+  const panOk = validPan(emp.pan);
+  const rate = num(emp.lowerTdsRate) > 0 || emp.lowerTdsRate === 0 ? num(emp.lowerTdsRate) : (panOk ? TDS_194J[kind].rate : TDS_194J.noPanRate);
+  // TDS is on the fee; reimbursements only if the company chooses (CBDT Circular 715).
+  const base = fee + earnings.extraFee + (company.tds194jOnReimbursement ? earnings.reimbursement : 0);
+  const gstPercent = num(emp.gstPercent);
+  const gst = r0((fee + earnings.extraFee) * gstPercent / 100);
+  const fyBase = num(fy.base), fyTds = num(fy.tds);
+  const expectedYear = num(emp.monthlyFee) * 12;
+  let tdsEstimate = 0;
+  if (base > 0 && (fyBase + base > TDS_194J.threshold || expectedYear > TDS_194J.threshold)) {
+    // Once the threshold is crossed, TDS also covers earlier untaxed fees this year.
+    // Capped at this month's taxable amount; any balance follows next month.
+    tdsEstimate = Math.min(base, Math.max(0, r0((fyBase + base) * rate / 100) - fyTds));
+  }
+  let tds = tdsEstimate;
+  if (input.tdsOverride !== undefined && input.tdsOverride !== null && input.tdsOverride !== '') tds = r0(input.tdsOverride);
+  const recurringLines = paidDays > 0 ? recurringDeductionsOf(emp) : [];
+  const deductions = {
+    pf: 0, vpf: 0, esi: 0, pt: 0, lwf: 0, tds,
+    loan: r0(input.loanRecovery), gratuity: 0,
+    recurring: recurringLines.reduce((t, d) => t + d.amount, 0),
+    other: r0(input.otherDeduction)
+  };
+  const totalDeductions = Object.values(deductions).reduce((t, n) => t + n, 0);
+  const net = gross + gst - totalDeductions;
+  const warnings = [];
+  if (!num(emp.monthlyFee)) warnings.push('No monthly fee set for this consultant.');
+  if (!panOk) warnings.push(`PAN missing/invalid — TDS at ${TDS_194J.noPanRate}% (Sec 206AA).`);
+  if (net < 0) warnings.push('Net payable is negative — reduce deductions.');
+  if (gstPercent && !emp.gstin) warnings.push('GST is charged but the consultant\'s GSTIN is missing.');
+  return {
+    kind: 'consultant',
+    daysInMonth: dim, onRollsDays: onRolls, lopDays, paidDays, ncpDays: lopDays,
+    earnings, gross, gst, gstPercent,
+    consultancy: { fee, extraFee: earnings.extraFee, section: '194J', type: kind, typeLabel: TDS_194J[kind].label, rate, base, fyBaseBefore: fyBase, fyTdsBefore: fyTds, threshold: TDS_194J.threshold, lowerRate: num(emp.lowerTdsRate) > 0 || emp.lowerTdsRate === 0 },
+    pf: { applicable: false, wages: 0, epfWages: 0, epsWages: 0, edliWages: 0, employee: 0, vpf: 0, eps: 0, employerEpf: 0, edli: 0, adminCharges: 0 },
+    esi: { applicable: false, wages: 0, employee: 0, employer: 0, days: paidDays },
+    pt: 0, ptState: 'NONE', lwf: { employee: 0, employer: 0 },
+    tds, tdsEstimate, tdsFixed: null, deductions, recurringLines, totalDeductions, net,
+    employerCost: gross + gst, ctcMonthly: fee + earnings.extraFee + gst, warnings
+  };
+}
+
 /**
  * Compute one employee's pay for one month.
  * @param emp     employee master record
@@ -251,7 +335,8 @@ function payFactor(basis, paidDays, dim) {
  * @param input   per-run inputs: { lopDays, arrears, overtime, incentive, bonus,
  *                reimbursement, otherDeduction, loanRecovery, tdsOverride }
  */
-function computeEmployeePay(emp, company, month, input = {}, limits = limitsFor(month)) {
+function computeEmployeePay(emp, company, month, input = {}, limits = limitsFor(month), fy) {
+  if (isConsultant(emp)) return computeConsultantPay(emp, company, month, input, fy);
   const L = limits;
   const { salary, note: salaryNote } = salaryForMonth(emp, month);
   const dim = daysInMonth(month);
@@ -370,7 +455,7 @@ function computeEmployeePay(emp, company, month, input = {}, limits = limitsFor(
 
   return {
     daysInMonth: dim, onRollsDays: onRolls, lopDays, paidDays, ncpDays: lopDays,
-    earnings, gross, pf, esi, pt, ptState, lwf, tds, tdsEstimate, tdsFixed, deductions, recurringLines, totalDeductions, net, employerCost, ctcMonthly, warnings
+    kind: 'employee', earnings, gross, pf, esi, pt, ptState, lwf, tds, tdsEstimate, tdsFixed, deductions, recurringLines, totalDeductions, net, employerCost, ctcMonthly, warnings
   };
 }
 
@@ -428,5 +513,5 @@ module.exports = {
   PF_CEILING, ESI_CEILING, LIMIT_FIELDS, DEFAULT_LIMITS, limitsFor, fixedTotal, wageTotal, isRecovered, recurringDeductionsOf, revisionsOf, salaryOn, salaryForMonth, FIXED_COMPONENTS, VARIABLE_EARNINGS, PT_STATES,
   daysInMonth, monthStart, monthEnd, ageOn, employedDays, isOnRolls,
   professionalTax, annualIncomeTax, monthlyFixedGross, payFactor,
-  computeEmployeePay, pfChallan, esiSummary, fullAndFinal, parseCustomSlabs
+  computeEmployeePay, computeConsultantPay, TDS_194J, isConsultant, fyStart, pfChallan, esiSummary, fullAndFinal, parseCustomSlabs
 };
