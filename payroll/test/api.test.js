@@ -459,9 +459,11 @@ test('consultants (194J) and approved claims paid with salary or fees, even afte
   const reg = (await staff('GET', `${C}/runs/${dec.id}/export/register.csv`)).data;
   assert.ok(!reg.includes('Kavya'));
   const cons = (await staff('GET', `${C}/runs/${dec.id}/export/consultants.csv`)).data;
-  assert.match(cons, /Kavya Consultant,ABCDE1234F,29ABCDE1234F1Z5,194J\(b\),80000/);
+  assert.match(cons, /Kavya Consultant,ABCDE1234F,29ABCDE1234F1Z5,393\(1\) — professional services,80000/);
+  // Income-tax Act, 2025 references (Dec 2026), with the old section alongside.
   const tds = (await staff('GET', `${C}/runs/${dec.id}/export/tds.csv`)).data;
-  assert.match(tds, /Kavya Consultant,ABCDE1234F,194J,26Q/);
+  assert.match(tds, /Section \(Income-tax Act, 2025\)/);
+  assert.match(tds, /Kavya Consultant,ABCDE1234F,393\(1\),194J,Form 140/);
   const pdf = await fetch(`${base}${C}/runs/${dec.id}/payslips.pdf?employee=${c.data.id}&download=1`, { headers: { Cookie: staff.cookie() } });
   assert.match(pdf.headers.get('content-disposition'), /Payment_Advice_K1/);
   // Finalizing marks both claims paid.

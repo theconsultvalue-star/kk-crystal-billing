@@ -218,3 +218,15 @@ test('consultant: TDS u/s 194J, threshold catch-up, no PAN, GST, reimbursements'
   assert.equal(e.computeEmployeePay({ ...c, lowerTdsRate: 5 }, company, '2026-10', {}).tds, 5000);
   assert.equal(e.fyStart('2027-02'), '2026-04');
 });
+
+test('income-tax references follow the Income-tax Act, 2025 from April 2026', () => {
+  assert.equal(e.taxLaw('2026-04').salary, '392');
+  assert.equal(e.taxLaw('2026-04').fees, '393(1)');
+  assert.equal(e.taxLaw('2026-04').salaryReturn, 'Form 138');
+  assert.equal(e.taxLaw('2026-04').feesReturn, 'Form 140');
+  assert.equal(e.taxLaw('2026-03').salary, '192');
+  assert.equal(e.taxLaw('2026-03').feesReturn, 'Form 26Q');
+  const r = e.computeEmployeePay({ code: 'C', name: 'C', doj: '2026-04-01', engagementType: 'consultant', monthlyFee: 90000 }, company, '2026-10', {});
+  assert.match(r.warnings.join(), /Sec 397\(2\)/);
+  assert.equal(r.consultancy.section, '393(1)');
+});

@@ -1,5 +1,5 @@
 // Statutory and payroll export files built from a computed payroll run.
-const { FIXED_COMPONENTS, VARIABLE_EARNINGS, PT_STATES } = require('./engine');
+const { FIXED_COMPONENTS, VARIABLE_EARNINGS, PT_STATES, taxLaw } = require('./engine');
 const isFee = (r) => r.result.kind === 'consultant';
 const salaried = (run) => run.rows.filter((r) => !isFee(r));
 
@@ -102,31 +102,35 @@ function buildPtCsv(run) {
   return toCsv(['Emp Code', 'Name', 'State', 'Gross', 'Professional Tax'], rows);
 }
 
-// Salary TDS (Sec 192, Form 24Q) and consultants' TDS (Sec 194J, Form 26Q) in one list.
+// Salary TDS and consultants' TDS in one list. Income-tax Act, 2025 (from
+// Apr 2026): Sec 392 / Form 138 and Sec 393(1) / Form 140; earlier months:
+// Sec 192 / 24Q and 194J / 26Q.
 function buildTdsCsv(run) {
+  const L = taxLaw(run.month);
   const rows = run.rows
     .filter((r) => r.result.tds > 0)
     .sort((a, b) => (isFee(a) ? 1 : 0) - (isFee(b) ? 1 : 0))
     .map((r) => {
       const x = r.result;
       return isFee(r)
-        ? [r.emp.code, r.emp.name, (r.emp.pan || '').toUpperCase(), '194J', '26Q', x.consultancy.type === 'technical' ? '194J(a) technical' : '194J(b) professional', x.consultancy.base, `${x.consultancy.rate}%`, x.tds]
-        : [r.emp.code, r.emp.name, (r.emp.pan || '').toUpperCase(), '192', '24Q', `Salary — ${r.emp.taxRegime === 'old' ? 'old' : 'new'} regime`, x.gross - (x.earnings.reimbursement || 0), '', x.tds];
+        ? [r.emp.code, r.emp.name, (r.emp.pan || '').toUpperCase(), L.fees, L.feesOld || '', L.feesReturn, x.consultancy.type === 'technical' ? 'Fees for technical services' : 'Fees for professional services', x.consultancy.base, `${x.consultancy.rate}%`, x.tds]
+        : [r.emp.code, r.emp.name, (r.emp.pan || '').toUpperCase(), L.salary, L.salaryOld || '', L.salaryReturn, `Salary — ${r.emp.taxRegime === 'old' ? 'old regime' : `new regime (Sec ${L.newRegime})`}`, x.gross - (x.earnings.reimbursement || 0), '', x.tds];
     });
-  return toCsv(['Code', 'Name', 'PAN', 'Section', 'Return', 'Nature', 'Amount Paid / Credited', 'Rate', 'TDS Deducted'], rows);
+  return toCsv([`Code`, 'Name', 'PAN', `Section (${L.act})`, 'Earlier section (1961 Act)', 'TDS Return', 'Nature of payment', 'Amount Paid / Credited', 'Rate', 'TDS Deducted'], rows);
 }
 
-/** Consultants paid this month: fee, GST, TDS u/s 194J, reimbursements, net. */
+/** Consultants paid this month: fee, GST, TDS (Sec 393(1); earlier 194J), reimbursements, net. */
 function buildConsultantCsv(run) {
+  const L = taxLaw(run.month);
   const list = run.rows.filter(isFee);
   const rows = list.map((r) => {
     const x = r.result, c = x.consultancy;
-    return [r.emp.code, r.emp.name, (r.emp.pan || '').toUpperCase(), r.emp.gstin || '', c.type === 'technical' ? '194J(a)' : '194J(b)',
+    return [r.emp.code, r.emp.name, (r.emp.pan || '').toUpperCase(), r.emp.gstin || '', c.type === 'technical' ? L.feesTechnical : L.feesProfessional,
       c.fee, c.extraFee, x.gstPercent ? `${x.gstPercent}%` : '', x.gst, c.base, `${c.rate}%`, x.tds, x.earnings.reimbursement, x.deductions.loan + x.deductions.recurring + x.deductions.other, x.net];
   });
   const t = (i) => rows.reduce((a, r) => a + (Number(r[i]) || 0), 0);
   if (rows.length) rows.push(['TOTAL', '', '', '', '', t(5), t(6), '', t(8), t(9), '', t(11), t(12), t(13), t(14)]);
-  return toCsv(['Code', 'Name', 'PAN', 'GSTIN', 'Section', 'Professional Fee', 'Additional Fee', 'GST %', 'GST', 'TDS Base', 'TDS Rate', 'TDS 194J', 'Reimbursements', 'Other Deductions', 'Net Payable'], rows);
+  return toCsv(['Code', 'Name', 'PAN', 'GSTIN', 'Section', 'Professional Fee', 'Additional Fee', 'GST %', 'GST', 'TDS Base', 'TDS Rate', `TDS u/s ${L.fees}`, 'Reimbursements', 'Other Deductions', 'Net Payable'], rows);
 }
 
 module.exports = { toCsv, buildEcr, buildEsicCsv, buildRegisterCsv, buildBankCsv, buildPtCsv, buildTdsCsv, buildConsultantCsv };

@@ -1,6 +1,6 @@
 // PDF output: payslips, HR letters and Full & Final statements.
 const PDFDocument = require('pdfkit');
-const { FIXED_COMPONENTS, VARIABLE_EARNINGS } = require('./engine');
+const { FIXED_COMPONENTS, VARIABLE_EARNINGS, taxLaw } = require('./engine');
 const SalaryCalc = require('./public/salary.js');
 
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
@@ -70,7 +70,7 @@ function drawPayslip(doc, company, run, row) {
     ['ESI No.', emp.esiNumber], ['Bank', emp.bankName],
     ['Bank A/c No.', emp.bankAccount], ['IFSC', emp.bankIfsc && emp.bankIfsc.toUpperCase()],
     ['Mobile', emp.phone], ['Email', emp.email],
-    ['Tax Regime', emp.taxRegime === 'old' ? 'Old regime' : 'New regime'], ['Location (PT)', x.ptState && x.ptState !== 'NONE' ? x.ptState : '']
+    ['Tax Regime', emp.taxRegime === 'old' ? 'Old regime' : `New regime (Sec ${taxLaw(run.month).newRegime})`], ['Location (PT)', x.ptState && x.ptState !== 'NONE' ? x.ptState : '']
   ].filter(([, v]) => v);
   doc.fontSize(8.5);
   let y = doc.y;
@@ -196,9 +196,11 @@ function drawPayslip(doc, company, run, row) {
   doc.fontSize(7.5).fillColor('#888').text('This is a computer-generated payslip and does not require a signature.', left, y + 10, { width, align: 'center' });
 }
 
-// Consultants: a payment advice for professional fees (TDS u/s 194J), not a payslip.
+// Consultants: a payment advice for professional fees (TDS u/s 393(1) of the
+// Income-tax Act, 2025; earlier 194J), not a payslip.
 function drawConsultantAdvice(doc, company, run, row) {
   const { emp, result: x } = row;
+  const L = taxLaw(run.month);
   const c = x.consultancy;
   companyHeader(doc, company, `Payment Advice — Professional Fees for ${monthLabel(run.month)}`);
   const left = 40, width = doc.page.width - 80, colW = width / 2, lh = 16;
@@ -208,7 +210,7 @@ function drawConsultantAdvice(doc, company, run, row) {
     ['Engagement from', fmtDate(emp.doj)], ['Engagement to', emp.exitDate && fmtDate(emp.exitDate)],
     ['Bank', emp.bankName], ['Bank A/c No.', emp.bankAccount],
     ['IFSC', emp.bankIfsc && emp.bankIfsc.toUpperCase()], ['Email', emp.email],
-    ['Nature of service', c.type === 'technical' ? 'Technical services — Sec 194J(a)' : 'Professional services — Sec 194J(b)'], ['Days on contract', `${x.paidDays} / ${x.daysInMonth}`]
+    ['Nature of service', c.type === 'technical' ? `Technical services — Sec ${L.feesTechnical}` : `Professional services — Sec ${L.feesProfessional}`], ['Days on contract', `${x.paidDays} / ${x.daysInMonth}`]
   ].filter(([, v]) => v);
   doc.fontSize(8.5);
   let y = doc.y;
@@ -234,7 +236,7 @@ function drawConsultantAdvice(doc, company, run, row) {
   if (x.gst) band(`GST @ ${x.gstPercent}%`, x.gst);
   band('Total fee' + (x.gst ? ' (incl. GST)' : ''), c.fee + c.extraFee + x.gst, { bold: true, shade: '#f6f7f9' });
   const ded = [
-    [`TDS u/s 194J @ ${c.rate}%${c.lowerRate ? ' (lower-deduction certificate)' : ''} on Rs ${inr(c.base)}`, x.tds],
+    [`TDS u/s ${L.fees}${L.feesOld ? ` (old ${L.feesOld})` : ''} @ ${c.rate}%${c.lowerRate ? ` (lower-deduction certificate, Sec ${L.lowerCert})` : ''} on Rs ${inr(c.base)}`, x.tds],
     ['Loan / advance recovery', x.deductions.loan],
     ...(x.recurringLines || []).map((d) => [d.label, d.amount]),
     ['Other deductions', x.deductions.other]
@@ -255,7 +257,7 @@ function drawConsultantAdvice(doc, company, run, row) {
   y += 26;
   doc.font('Helvetica').fontSize(8.5).fillColor('#444').text(amountInWords(x.net), left, y);
   y += 18;
-  doc.fontSize(8).fillColor('#555').text(`TDS is deposited under Section 194J and reported in Form 26Q; it will appear in your Form 26AS / AIS against PAN ${emp.pan ? emp.pan.toUpperCase() : '(not given)'}. ${c.fyBaseBefore ? `Fees credited earlier this financial year: Rs ${inr(c.fyBaseBefore)}; TDS: Rs ${inr(c.fyTdsBefore)}.` : ''} This engagement is on a professional (contract for service) basis; PF, ESI and Professional Tax do not apply.`, left, y, { width });
+  doc.fontSize(8).fillColor('#555').text(`TDS is deducted under Section ${L.fees} of the ${L.act}${L.feesOld ? ` (Section ${L.feesOld} of the 1961 Act)` : ''}, reported in ${L.feesReturn}${L.feesReturnOld ? ` (earlier ${L.feesReturnOld})` : ''}, and certified in ${L.feesCert}; it will appear in your ${L.annualStatement} / AIS against PAN ${emp.pan ? emp.pan.toUpperCase() : '(not given)'}. ${c.fyBaseBefore ? `Fees credited earlier this ${L.year}: Rs ${inr(c.fyBaseBefore)}; TDS: Rs ${inr(c.fyTdsBefore)}.` : ''} This engagement is on a professional (contract for service) basis; PF, ESI and Professional Tax do not apply.`, left, y, { width });
   doc.fontSize(7.5).fillColor('#888').text('This is a computer-generated payment advice and does not require a signature.', left, doc.y + 14, { width, align: 'center' });
 }
 
@@ -431,7 +433,7 @@ I, {{name}} (Employee Code: {{code}}), {{designation}}, whose last working day i
 
 4. I will not use Company information or contacts in a way that harms the Company.
 
-5. My contact details for full and final settlement, PF and Form 16 are as recorded with the Company.
+5. My contact details for full and final settlement, PF and the TDS certificate (Form 130, earlier Form 16) are as recorded with the Company.
 
 
 Signature: ____________________

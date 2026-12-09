@@ -139,6 +139,7 @@ app.post('/api/logout', (req, res) => { auth.clearSession(req, res); res.json({ 
 app.get('/api/meta', (req, res) => {
   res.json({
     fixedComponents: engine.FIXED_COMPONENTS,
+    taxLaw: engine.TAX_LAW, newActFrom: engine.NEW_ACT_FROM,
     variableEarnings: engine.VARIABLE_EARNINGS,
     ptStates: Object.entries(engine.PT_STATES).map(([code, s]) => ({ code, label: s.label })),
     employeeOptions: EMP_OPTIONS,
@@ -508,12 +509,13 @@ function cleanEmployee(body) {
     e.leaveOpening = lo;
   }
   for (const k of ['vpfPercent', 'taxDeductions', 'reimbursementLimit']) if (k in e) e[k] = Number(e[k]) || 0;
-  // Salaried employee (TDS u/s 192) or consultant on professional fees (TDS u/s 194J).
+  // Salaried employee (TDS u/s 392, Income-tax Act 2025; earlier 192) or consultant
+  // on professional fees (TDS u/s 393(1); earlier 194J).
   if ('engagementType' in e) e.engagementType = e.engagementType === 'consultant' ? 'consultant' : 'employee';
   if ('tds194jType' in e) e.tds194jType = engine.TDS_194J[e.tds194jType] ? e.tds194jType : 'professional';
   if ('gstPercent' in e) { e.gstPercent = Number(e.gstPercent) || 0; if (![0, 5, 12, 18, 28].includes(e.gstPercent)) throw bad('GST rate must be 0, 5, 12, 18 or 28%.'); }
   if ('gstin' in e) { e.gstin = String(e.gstin || '').trim().toUpperCase(); if (e.gstin && !/^\d{2}[A-Z]{5}\d{4}[A-Z][A-Z\d]Z[A-Z\d]$/.test(e.gstin)) throw bad('GSTIN looks wrong (15 characters, e.g. 29ABCDE1234F1Z5).'); }
-  // Lower-deduction certificate (Sec 197): blank = normal rate.
+  // Lower-deduction certificate (Sec 395(1), Form 128; earlier Sec 197 / Form 13): blank = normal rate.
   if ('lowerTdsRate' in e) e.lowerTdsRate = e.lowerTdsRate === '' || e.lowerTdsRate === null || e.lowerTdsRate === undefined ? '' : Math.min(30, Math.max(0, Number(e.lowerTdsRate) || 0));
   if ('monthlyFee' in e) e.monthlyFee = Math.max(0, Math.round(Number(e.monthlyFee) || 0));
   // Blank = use the estimate; a number (even 0) = deduct that TDS every month.
@@ -1318,7 +1320,7 @@ async function recomputeRun(run, company) {
           input.arrearsAuto = true;
         } else if (input.arrearsAuto) { input.arrears = 0; input.arrearsOther = 0; delete input.arrearsAuto; }
       }
-      // Consultants: fees and TDS already paid this financial year (194J threshold).
+      // Consultants: fees and TDS already paid this tax year (₹50,000 threshold, Sec 393(1)).
       let fy;
       if (engine.isConsultant(emp)) {
         fy = { base: 0, tds: 0 };

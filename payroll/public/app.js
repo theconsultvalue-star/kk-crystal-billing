@@ -154,6 +154,8 @@ function table(cols, rows, { onRow, empty = 'Nothing here yet.', foot } = {}) {
 
 const pageHead = (title, sub, ...tools) => h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, title), sub && h('div', { class: 'sub' }, sub)), h('div', { class: 'toolbar' }, tools));
 const empOptions = (list = state.employees, blank) => [...(blank ? [{ value: '', label: blank }] : []), ...list.map((e) => ({ value: e.id, label: `${e.name} (${e.code})${e.exitDate ? ' — exited' : ''}` }))];
+// Income-tax Act, 2025 from April 2026; the 1961 Act's references for earlier months.
+const lawFor = (month) => ((month || state.meta.newActFrom) >= state.meta.newActFrom ? state.meta.taxLaw.new : state.meta.taxLaw.old);
 const isConsultantEmp = (e) => !!e && e.engagementType === 'consultant';
 const isActive = (e) => !e.exitDate || e.exitDate >= todayIso();
 const monthlyGross = (e) => state.meta.fixedComponents.reduce((s, c) => s + (Number((e.salary || {})[c.key]) || 0), 0);
@@ -211,7 +213,7 @@ const companySpecs = () => [
   { key: 'address', label: 'Registered address', type: 'textarea', wide: true, rows: 2 },
   { key: 'state', label: 'State' },
   { key: 'pan', label: 'PAN' },
-  { key: 'tan', label: 'TAN', help: 'Needed for TDS returns (24Q)' },
+  { key: 'tan', label: 'TAN', help: 'Needed for TDS returns (Form 138 for salary, Form 140 for fees — earlier 24Q / 26Q)' },
   { key: 'gstin', label: 'GSTIN' },
   { key: 'cin', label: 'CIN / LLPIN' }
 ];
@@ -267,7 +269,7 @@ PAGES.company = async () => {
     { key: 'lwfEmployee', label: 'LWF — employee (₹)', type: 'number' },
     { key: 'lwfEmployer', label: 'LWF — employer (₹)', type: 'number' },
     { key: 'lwfMonths', label: 'LWF deduction months', placeholder: '6,12', help: 'Month numbers, e.g. 6,12 for June & December.' },
-    { key: 'tds194jOnReimbursement', label: 'Consultants: deduct 194J TDS on reimbursements too', type: 'checkbox', help: 'Off = TDS only on the fee, reimbursements of actual bills paid in full. CBDT Circular 715 treats reimbursements as part of fees — tick if your tax advisor prefers that.' },
+    { key: 'tds194jOnReimbursement', label: 'Consultants: deduct TDS (Sec 393(1)) on reimbursements too', type: 'checkbox', help: 'Off = TDS only on the fee; reimbursements of actual bills are paid in full. CBDT guidance has treated reimbursements as part of fees — tick if your tax advisor prefers that.' },
     { key: 'signatory', label: 'Signatory name (letters)' },
     { key: 'signatoryTitle', label: 'Signatory title' }
   ], c);
@@ -420,15 +422,15 @@ function employeeModal(emp) {
   }
   const engagement = form([
     { key: 'engagementType', label: 'Type of person', type: 'select', wide: true, options: [
-      { value: 'employee', label: 'Employee — paid salary (TDS u/s 192, PF / ESI / PT apply)' },
-      { value: 'consultant', label: 'Consultant — paid professional fees (TDS u/s 194J, no PF / ESI / PT)' }] }
+      { value: 'employee', label: 'Employee — paid salary (TDS u/s 392 of the Income-tax Act 2025, old 192; PF / ESI / PT apply)' },
+      { value: 'consultant', label: 'Consultant — paid professional fees (TDS u/s 393(1) of the Income-tax Act 2025, old 194J; no PF / ESI / PT)' }] }
   ], { engagementType: emp.engagementType || 'employee' });
   const consultant = form([
     { key: 'monthlyFee', label: 'Monthly professional fee (₹)', type: 'number', min: 0, help: canSalary() ? 'Before GST. Changes are kept in a history.' : 'Only logins with salary rights can change the fee.' },
     { key: 'tds194jType', label: 'Nature of service (TDS rate)', type: 'select', options: [
-      { value: 'professional', label: 'Professional services — 194J(b), 10%' },
-      { value: 'technical', label: 'Technical services / call centre — 194J(a), 2%' }] },
-    { key: 'lowerTdsRate', label: 'Lower TDS rate % (Sec 197 certificate)', type: 'number', min: 0, blankAs: '', help: 'Leave blank unless the consultant has given a lower-deduction certificate.' },
+      { value: 'professional', label: 'Professional services — Sec 393(1) (old 194J(b)), 10%' },
+      { value: 'technical', label: 'Technical services / call centre — Sec 393(1) (old 194J(a)), 2%' }] },
+    { key: 'lowerTdsRate', label: 'Lower TDS rate % (Sec 395(1) certificate)', type: 'number', min: 0, blankAs: '', help: 'Leave blank unless the consultant has given a lower / nil deduction certificate (Form 128; earlier Sec 197 / Form 13).' },
     { key: 'gstPercent', label: 'GST charged by the consultant', type: 'select', options: [{ value: '0', label: 'Not registered / no GST' }, { value: '18', label: '18%' }, { value: '12', label: '12%' }, { value: '5', label: '5%' }] },
     { key: 'gstin', label: "Consultant's GSTIN" },
     { key: 'feeProrate', label: 'Reduce the fee for part months / days absent', type: 'checkbox', help: 'Untick to pay the full monthly fee for any month the contract is running.' }
@@ -459,8 +461,8 @@ function employeeModal(emp) {
     { key: 'ptApplicable', label: 'Professional Tax applicable', type: 'checkbox' },
     { key: 'ptState', label: 'PT state', type: 'select', options: ptOpts },
     { key: 'lwfApplicable', label: 'LWF applicable', type: 'checkbox' },
-    { key: 'taxRegime', label: 'Income-tax regime', type: 'select', options: [{ value: 'new', label: 'New regime (115BAC)' }, { value: 'old', label: 'Old regime' }] },
-    { key: 'taxDeductions', label: 'Old-regime deductions / yr (₹)', type: 'number', help: '80C, 80D, HRA exemption etc. — used for the TDS estimate' },
+    { key: 'taxRegime', label: 'Income-tax regime', type: 'select', options: [{ value: 'new', label: 'New regime — Sec 202 (old 115BAC)' }, { value: 'old', label: 'Old regime (opted out of Sec 202)' }] },
+    { key: 'taxDeductions', label: 'Old-regime deductions / yr (₹)', type: 'number', help: 'Chapter VIII deductions (old 80C, 80D etc.), HRA exemption — used for the TDS estimate' },
     { key: 'tdsMonthly', label: 'Fixed TDS per month (₹)', type: 'number', min: 0, blankAs: '', help: 'Blank = the app estimates TDS. Enter the figure from your tax working to deduct that every month (a figure typed in a payroll run still wins).' }
   ], emp);
 
@@ -536,8 +538,8 @@ function employeeModal(emp) {
 
   const salaryFs = h('fieldset', {}, h('legend', {}, 'Salary structure'), salaryNode);
   const statutoryFs = h('fieldset', {}, h('legend', {}, 'Statutory (PF / ESI / PT / Tax)'), statutory.node);
-  const consultantFs = h('fieldset', {}, h('legend', {}, 'Consultancy fee & TDS u/s 194J'), consultant.node,
-    h('p', { class: 'help' }, 'TDS is deducted at the rate above (20% if PAN is missing) once the year\'s fees cross ₹50,000, with catch-up for earlier months. Approved reimbursements are paid with the fee. The monthly document is a Payment Advice instead of a payslip.'));
+  const consultantFs = h('fieldset', {}, h('legend', {}, 'Consultancy fee & TDS u/s 393(1) (old 194J)'), consultant.node,
+    h('p', { class: 'help' }, 'TDS is deducted at the rate above (20% if PAN is missing — Sec 397(2), old 206AA) once the tax year\'s fees cross ₹50,000, with catch-up for earlier months. Approved reimbursements are paid with the fee. The monthly document is a Payment Advice instead of a payslip.'));
   const typeSel = engagement.inputs[0].input;
   const showType = () => { const c = typeSel.value === 'consultant'; salaryFs.hidden = c; statutoryFs.hidden = c; consultantFs.hidden = !c; };
   typeSel.addEventListener('change', showType); showType();
@@ -605,7 +607,7 @@ PAGES.employees = async () => {
       { label: 'Name', render: (e) => h('strong', {}, e.name) },
       { label: 'Designation', key: 'designation' },
       { label: 'Department', key: 'department' },
-      { label: 'Type', render: (e) => (isConsultantEmp(e) ? pill('pending', 'Consultant · 194J') : pill('open', 'Salaried · 192')) },
+      { label: 'Type', render: (e) => (isConsultantEmp(e) ? pill('pending', 'Consultant · 393(1)') : pill('open', 'Salaried · 392')) },
       { label: 'Joined', render: (e) => dmy(e.doj) },
       { label: 'Monthly pay', num: true, render: (e) => num(isConsultantEmp(e) ? e.monthlyFee || 0 : monthlyGross(e)) },
       { label: 'PF', render: (e) => (isConsultantEmp(e) ? '—' : e.pfApplicable ? (e.uan ? pill('approved', 'UAN') : pill('pending', 'no UAN')) : '—') },
@@ -616,7 +618,7 @@ PAGES.employees = async () => {
   draw();
   const search = h('input', { placeholder: 'Search name, code, department…', oninput: (e) => { q = e.target.value.toLowerCase(); draw(); } });
   const sel = h('select', { onchange: (e) => { filter = e.target.value; draw(); } }, h('option', { value: 'active' }, 'Active'), h('option', { value: 'exited' }, 'Exited'), h('option', { value: 'all' }, 'All'));
-  const kindSel = h('select', { onchange: (e) => { kind = e.target.value; draw(); } }, h('option', { value: '' }, 'Salaried & consultants'), h('option', { value: 'employee' }, 'Salaried (TDS 192)'), h('option', { value: 'consultant' }, 'Consultants (TDS 194J)'));
+  const kindSel = h('select', { onchange: (e) => { kind = e.target.value; draw(); } }, h('option', { value: '' }, 'Salaried & consultants'), h('option', { value: 'employee' }, 'Salaried (TDS Sec 392)'), h('option', { value: 'consultant' }, 'Consultants (TDS Sec 393(1))'));
   return h('div', {}, pageHead('Employees', `${state.employees.filter(isActive).length} active`, search, sel, kindSel,
     h('a', { class: 'btn', href: curl('/employees/export.csv') }, 'Download employee master'),
     canEdit() && h('button', { onclick: importModal }, 'Import CSV'), canEdit() && h('button', { class: 'btn-primary', onclick: () => employeeModal() }, '+ Add employee')),
@@ -665,9 +667,9 @@ function consultantDetail(run, row) {
           line('Professional fee', c.fee), c.extraFee ? line('Additional fee', c.extraFee) : null, x.gst ? line(`GST @ ${x.gstPercent}%`, x.gst) : null,
           h('div', { class: 'total' }, 'Total fee'), h('div', { class: 'total' }, inr(c.fee + c.extraFee + x.gst)),
           reimb ? line('Reimbursements', reimb) : null)),
-        h('div', {}, h('h3', {}, 'TDS u/s 194J & deductions'), h('div', { class: 'kv' },
+        h('div', {}, h('h3', {}, `TDS u/s ${lawFor(run.month).fees} & deductions`), h('div', { class: 'kv' },
           line(`TDS @ ${c.rate}% on ₹${num(c.base)}`, x.deductions.tds),
-          line('Fees earlier this financial year', c.fyBaseBefore), line('TDS earlier this financial year', c.fyTdsBefore),
+          line(`Fees earlier this ${lawFor(run.month).year}`, c.fyBaseBefore), line(`TDS earlier this ${lawFor(run.month).year}`, c.fyTdsBefore),
           x.deductions.loan ? line('Loan / advance', x.deductions.loan) : null,
           (x.recurringLines || []).map((d) => line(d.label, d.amount)),
           x.deductions.other ? line('Other', x.deductions.other) : null,
@@ -747,7 +749,7 @@ async function runPage(runId) {
     h('thead', {}, h('tr', {}, h('th', {}, 'Employee'), h('th', { class: 'num' }, 'Paid days'), INPUT_COLS.map((c) => h('th', { class: 'num' }, c.label)), ['Gross', 'PF', 'ESI', 'PT', 'TDS', 'Deductions', 'Net pay'].map((x) => h('th', { class: 'num' }, x)), h('th', {}, ''))),
     h('tbody', {}, run.rows.map((row) => h('tr', {},
       h('td', {}, h('button', { class: 'linklike', onclick: () => rowDetail(run, row) }, row.emp.name), h('div', { class: 'help', style: 'white-space:nowrap' }, row.emp.code, ' ',
-        row.result.kind === 'consultant' ? h('span', { class: 'pill pending', title: 'Consultant — TDS u/s 194J' }, '194J') : null,
+        row.result.kind === 'consultant' ? h('span', { class: 'pill pending', title: `Consultant — TDS u/s ${lawFor(run.month).fees}` }, lawFor(run.month).fees) : null,
         row.offRolls ? h('span', { class: 'pill', title: 'Not on the rolls this month — only reimbursements are paid' }, 'claims only') : null, ' ', row.result.warnings.length ? h('span', { class: 'warn-icon', title: row.result.warnings.join('\n') }, '⚠') : '', ' ',
         h('button', { class: 'btn-sm', title: 'Download payslip', onclick: () => downloadPayslip(run, [row.employeeId]) }, '⬇'),
         canEdit() ? [' ', h('button', { class: 'btn-sm', title: row.emp.email ? `Email payslip to ${row.emp.email}` : 'No email in employee details', onclick: () => payslipEmailModal(run, [row.employeeId]).catch(fail) }, '✉')] : null)),
@@ -775,14 +777,14 @@ async function runPage(runId) {
       h('button', { onclick: () => go('#/payroll') }, '← All runs'), ...actions),
     h('div', { class: 'tiles' },
       [['Gross', T.gross], ['Net pay', T.net], ['PF challan', run.challan.total], ['ESI challan', run.esiSummary.total], ['Prof. Tax', T.pt],
-        ...(T.tds194j || T.consultants ? [['TDS 192 (salary)', T.tds192 ?? T.tds], ['TDS 194J (consultants)', T.tds194j]] : [['TDS', T.tds]]),
+        ...(T.tds194j || T.consultants ? [[`TDS ${lawFor(run.month).salary} (salary)`, T.tds192 ?? T.tds], [`TDS ${lawFor(run.month).fees} (consultants)`, T.tds194j]] : [['TDS', T.tds]]),
         ...(T.reimbursement ? [['Reimbursements', T.reimbursement]] : []), ['Cost to company', T.employerCost]]
         .map(([k, v]) => h('div', { class: 'tile' }, h('div', { class: 'k' }, k), h('div', { class: 'v' }, inr(v))))),
     h('div', { class: 'card' }, h('div', { class: 'toolbar', style: 'margin-bottom:12px' },
       h('a', { class: 'btn btn-sm', target: '_blank', href: curl(`/runs/${run.id}/payslips.pdf`) }, '📄 All payslips (one PDF)'),
       h('button', { class: 'btn-sm', title: 'One PDF file per employee, in a ZIP', onclick: () => downloadPayslip(run, null, true) }, '⬇ Separate payslips (ZIP)'),
       canEdit() ? h('button', { class: 'btn-sm', onclick: () => payslipEmailModal(run).catch(fail) }, '✉ Email payslips to employees') : null,
-      dl('register.csv', 'Salary register'), T.consultants ? dl('consultants.csv', 'Consultancy register (194J)') : null, dl('bank.csv', 'Bank transfer sheet'), dl('ecr.txt', 'PF ECR file'), dl('esic.csv', 'ESIC upload'), dl('pt.csv', 'PT report'), dl('tds.csv', T.consultants ? 'TDS report (192 & 194J)' : 'TDS report')),
+      dl('register.csv', 'Salary register'), T.consultants ? dl('consultants.csv', `Consultancy register (${lawFor(run.month).fees})`) : null, dl('bank.csv', 'Bank transfer sheet'), dl('ecr.txt', 'PF ECR file'), dl('esic.csv', 'ESIC upload'), dl('pt.csv', 'PT report'), dl('tds.csv', T.consultants ? `TDS report (${lawFor(run.month).salary} & ${lawFor(run.month).fees})` : 'TDS report')),
     grid,
     h('p', { class: 'help' }, 'Click an employee for the full breakdown and their payslip; ⬇ downloads one payslip and ✉ emails it to that employee. LOP and Loan EMI fill automatically from approved unpaid leave and active loans; TDS shows the new/old-regime estimate as a placeholder — type a figure to override.')));
 }
@@ -804,8 +806,10 @@ PAGES.compliance = async (runId) => {
   const issues = run.rows.flatMap((r) => r.result.warnings.map((w) => ({ name: `${r.emp.name} (${r.emp.code})`, w })));
   const [y, m] = run.month.split('-').map(Number);
   const next = new Date(Date.UTC(y, m, 1)).toISOString().slice(0, 7);
-  const tdsTotal = run.rows.reduce((s, r) => s + r.result.tds, 0);
-  const quarter = m <= 3 ? 'Q4 (Jan–Mar) — 24Q due 31 May' : m <= 6 ? 'Q1 (Apr–Jun) — 24Q due 31 Jul' : m <= 9 ? 'Q2 (Jul–Sep) — 24Q due 31 Oct' : 'Q3 (Oct–Dec) — 24Q due 31 Jan';
+  const L = lawFor(run.month);
+  const salRows = run.rows.filter((r) => r.result.kind !== 'consultant'), feeRows = run.rows.filter((r) => r.result.kind === 'consultant');
+  const tdsSalary = salRows.reduce((s, r) => s + r.result.tds, 0), tdsFees = feeRows.reduce((s, r) => s + r.result.tds, 0);
+  const due = (ret) => (m <= 3 ? `Q4 (Jan–Mar) — ${ret} due 31 May` : m <= 6 ? `Q1 (Apr–Jun) — ${ret} due 31 Jul` : m <= 9 ? `Q2 (Jul–Sep) — ${ret} due 31 Oct` : `Q3 (Oct–Dec) — ${ret} due 31 Jan`);
 
   return h('div', {}, pageHead('Statutory Compliance', `${c.name} · PF code ${c.pfCode || '—'} · ESI code ${c.esiCode || '—'}`, sel),
     run.status === 'draft' ? h('div', { class: 'notice' }, 'This payroll is still a draft — finalize it before filing.') : null,
@@ -822,10 +826,16 @@ PAGES.compliance = async (runId) => {
       h('div', { class: 'card' }, h('h2', {}, 'Professional Tax'),
         Object.keys(ptByState).length ? kv([...Object.entries(ptByState).map(([s, v]) => [`${(state.meta.ptStates.find((x) => x.code === s) || {}).label || s} (${v.n} emp)`, v.amt]), ['Total PT', run.totals.pt, true]]) : h('p', { class: 'muted' }, 'No PT deducted this month.'),
         h('div', { class: 'toolbar', style: 'margin-top:12px' }, dl('pt.csv', 'Download PT report'))),
-      h('div', { class: 'card' }, h('h2', {}, 'TDS on salary (Sec 192)'),
-        kv([['Employees with TDS', String(run.rows.filter((r) => r.result.tds > 0).length)], ['TDS deducted', tdsTotal, true]]),
-        h('p', { class: 'help' }, `Deposit via Challan ITNS 281 by 07-${next.slice(5)}-${next.slice(0, 4)}${m === 3 ? ' (March: by 30 April)' : ''}. Quarter: ${quarter}.`),
+      h('div', { class: 'card' }, h('h2', {}, `TDS on salary (Sec ${L.salary}${L.salaryOld ? `, old ${L.salaryOld}` : ''})`),
+        h('p', { class: 'help' }, L.act),
+        kv([['Employees with TDS', String(salRows.filter((r) => r.result.tds > 0).length)], ['TDS deducted', tdsSalary, true]]),
+        h('p', { class: 'help' }, `Deposit by 07-${next.slice(5)}-${next.slice(0, 4)}${m === 3 ? ' (March: by 30 April)' : ''}. Quarterly return: ${due(L.salaryReturn)}. Annual certificate to employees: ${L.salaryCert}.`),
         h('div', { class: 'toolbar', style: 'margin-top:12px' }, dl('tds.csv', 'Download TDS report'))),
+      feeRows.length ? h('div', { class: 'card' }, h('h2', {}, `TDS on consultants' fees (Sec ${L.fees}${L.feesOld ? `, old ${L.feesOld}` : ''})`),
+        h('p', { class: 'help' }, L.act),
+        kv([['Consultants with TDS', String(feeRows.filter((r) => r.result.tds > 0).length)], ['TDS deducted', tdsFees, true]]),
+        h('p', { class: 'help' }, `Deposit by 07-${next.slice(5)}-${next.slice(0, 4)}${m === 3 ? ' (March: by 30 April)' : ''}. Quarterly return: ${due(L.feesReturn)}. Quarterly certificate to consultants: ${L.feesCert}.`),
+        h('div', { class: 'toolbar', style: 'margin-top:12px' }, dl('consultants.csv', 'Download consultancy register'))) : null,
       h('div', { class: 'card' }, h('h2', {}, 'Labour Welfare Fund'),
         kv([['Employee contribution', run.totals.lwfEmployee], ['Employer contribution', run.totals.lwfEmployer], ['Total LWF', run.totals.lwfEmployee + run.totals.lwfEmployer, true]]),
         h('p', { class: 'help' }, `Deducted in months: ${c.lwfMonths || '—'} (set in Company Settings).`))));
@@ -942,7 +952,7 @@ PAGES.helpdesk = async () => {
   function newTicket() {
     const f = form([
       { key: 'employeeId', label: 'Raised by', type: 'select', options: empOptions(state.employees, '— (HR / general)') },
-      { key: 'category', label: 'Category', type: 'select', options: ['Payroll', 'PF / UAN', 'ESI', 'Tax / Form 16', 'Leave & attendance', 'Reimbursement', 'Letters / documents', 'IT / assets', 'Grievance', 'Other'].map((x) => ({ value: x, label: x })) },
+      { key: 'category', label: 'Category', type: 'select', options: ['Payroll', 'PF / UAN', 'ESI', 'Tax / Form 130 (Form 16)', 'Leave & attendance', 'Reimbursement', 'Letters / documents', 'IT / assets', 'Grievance', 'Other'].map((x) => ({ value: x, label: x })) },
       { key: 'priority', label: 'Priority', type: 'select', default: 'medium', options: ['low', 'medium', 'high'].map((x) => ({ value: x, label: x })) },
       { key: 'subject', label: 'Subject', required: true, wide: true },
       { key: 'description', label: 'Details', type: 'textarea', wide: true, rows: 4 }

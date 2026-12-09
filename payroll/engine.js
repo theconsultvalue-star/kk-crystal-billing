@@ -152,7 +152,34 @@ function professionalTax({ state, gross, month, gender, customSlabs }) {
   return isFeb && slab.feb ? slab.feb : slab.amt;
 }
 
-// ---- Income tax (TDS on salary, Sec 192) — annual projection, spread evenly ----
+// ---- Which income-tax law applies ----
+// The Income-tax Act, 2025 replaced the 1961 Act from 1 April 2026 (tax year
+// 2026-27): new section numbers and renumbered forms (Income-tax Rules, 2026).
+// Months before April 2026 keep the 1961 references so returns for those
+// quarters stay right.
+const TAX_LAW = {
+  new: {
+    act: 'Income-tax Act, 2025', year: 'tax year',
+    salary: '392', salaryOld: '192',
+    fees: '393(1)', feesOld: '194J', feesTable: 'Table Sl. 6(iii)',
+    feesTechnical: '393(1) — technical services', feesProfessional: '393(1) — professional services',
+    noPan: '397(2)', noPanOld: '206AA', lowerCert: '395(1)', lowerCertOld: '197', lowerCertForm: 'Form 128',
+    newRegime: '202', newRegimeOld: '115BAC', rebate: '156', rebateOld: '87A',
+    salaryReturn: 'Form 138', salaryReturnOld: '24Q', feesReturn: 'Form 140', feesReturnOld: '26Q',
+    salaryCert: 'Form 130', salaryCertOld: 'Form 16', feesCert: 'Form 131', feesCertOld: 'Form 16A',
+    annualStatement: 'Form 168', annualStatementOld: 'Form 26AS'
+  },
+  old: {
+    act: 'Income-tax Act, 1961', year: 'financial year',
+    salary: '192', fees: '194J', feesTable: '', feesTechnical: '194J(a)', feesProfessional: '194J(b)',
+    noPan: '206AA', lowerCert: '197', lowerCertForm: 'Form 13', newRegime: '115BAC', rebate: '87A',
+    salaryReturn: 'Form 24Q', feesReturn: 'Form 26Q', salaryCert: 'Form 16', feesCert: 'Form 16A', annualStatement: 'Form 26AS'
+  }
+};
+const NEW_ACT_FROM = '2026-04';
+const taxLaw = (month) => ((month || NEW_ACT_FROM) >= NEW_ACT_FROM ? TAX_LAW.new : TAX_LAW.old);
+
+// ---- Income tax (TDS on salary, Sec 392 of the 2025 Act; earlier Sec 192) — annual projection, spread evenly ----
 function slabTax(income, slabs) {
   let tax = 0;
   let prev = 0;
@@ -170,14 +197,14 @@ function annualIncomeTax({ annualGross, regime, deductions }) {
     if (taxable <= 500000) tax = 0;
     return r0(tax * 1.04);
   }
-  // New regime (Sec 115BAC), FY 2025-26 onwards.
+  // New regime (Sec 202 of the 2025 Act; earlier Sec 115BAC), slabs from 2025-26.
   const taxable = Math.max(0, annualGross - 75000);
   let tax = slabTax(taxable, [
     [400000, 0], [800000, 0.05], [1200000, 0.1], [1600000, 0.15],
     [2000000, 0.2], [2400000, 0.25], [Infinity, 0.3]
   ]);
   if (taxable <= 1200000) tax = 0;
-  else tax = Math.min(tax, taxable - 1200000); // marginal relief on the 87A rebate
+  else tax = Math.min(tax, taxable - 1200000); // marginal relief on the rebate (Sec 156; earlier 87A)
   return r0(tax * 1.04);
 }
 
@@ -243,20 +270,21 @@ function payFactor(basis, paidDays, dim) {
   return Math.max(0, Math.min(1, paidDays / dim));
 }
 
-// ---- Consultants (professional fees, TDS u/s 194J) ----
-// Rates in percent. 194J(a) technical services 2%; 194J(b) professional
-// services 10%; 20% without a valid PAN (Sec 206AA). No TDS while the
-// year's fees to the person stay within ₹50,000 (Finance Act 2025).
+// ---- Consultants (fees for professional / technical services) ----
+// TDS u/s 393(1) of the Income-tax Act, 2025 (earlier 194J). Rates in
+// percent: technical services 2%, professional services 10%, 20% without a
+// valid PAN (Sec 397(2); earlier 206AA). No TDS while the year's fees to the
+// person stay within ₹50,000.
 const TDS_194J = {
-  professional: { label: 'Professional services — 194J(b), 10%', rate: 10 },
-  technical: { label: 'Technical services / call centre — 194J(a), 2%', rate: 2 },
+  professional: { label: 'Professional services — Sec 393(1) (old 194J(b)), 10%', rate: 10 },
+  technical: { label: 'Technical services / call centre — Sec 393(1) (old 194J(a)), 2%', rate: 2 },
   noPanRate: 20,
   threshold: 50000
 };
 const isConsultant = (emp) => emp && emp.engagementType === 'consultant';
 const validPan = (pan) => /^[A-Z]{5}\d{4}[A-Z]$/.test(String(pan || '').toUpperCase());
 
-/** Financial year (Apr–Mar) of a 'YYYY-MM' month, as its first month. */
+/** Tax year (Apr–Mar; "financial year" under the 1961 Act) of a 'YYYY-MM' month, as its first month. */
 function fyStart(month) {
   const [y, m] = month.split('-').map(Number);
   return `${m >= 4 ? y : y - 1}-04`;
@@ -311,14 +339,15 @@ function computeConsultantPay(emp, company, month, input = {}, fy = {}) {
   const net = gross + gst - totalDeductions;
   const warnings = [];
   if (!num(emp.monthlyFee)) warnings.push('No monthly fee set for this consultant.');
-  if (!panOk) warnings.push(`PAN missing/invalid — TDS at ${TDS_194J.noPanRate}% (Sec 206AA).`);
+  const law = taxLaw(month);
+  if (!panOk) warnings.push(`PAN missing/invalid — TDS at ${TDS_194J.noPanRate}% (Sec ${law.noPan}).`);
   if (net < 0) warnings.push('Net payable is negative — reduce deductions.');
   if (gstPercent && !emp.gstin) warnings.push('GST is charged but the consultant\'s GSTIN is missing.');
   return {
     kind: 'consultant',
     daysInMonth: dim, onRollsDays: onRolls, lopDays, paidDays, ncpDays: lopDays,
     earnings, gross, gst, gstPercent,
-    consultancy: { fee, extraFee: earnings.extraFee, section: '194J', type: kind, typeLabel: TDS_194J[kind].label, rate, base, fyBaseBefore: fyBase, fyTdsBefore: fyTds, threshold: TDS_194J.threshold, lowerRate: num(emp.lowerTdsRate) > 0 || emp.lowerTdsRate === 0 },
+    consultancy: { fee, extraFee: earnings.extraFee, section: law.fees, type: kind, typeLabel: kind === 'technical' ? `Technical services — Sec ${law.feesTechnical}, ${TDS_194J.technical.rate}%` : `Professional services — Sec ${law.feesProfessional}, ${TDS_194J.professional.rate}%`, rate, base, fyBaseBefore: fyBase, fyTdsBefore: fyTds, threshold: TDS_194J.threshold, lowerRate: num(emp.lowerTdsRate) > 0 || emp.lowerTdsRate === 0 },
     pf: { applicable: false, wages: 0, epfWages: 0, epsWages: 0, edliWages: 0, employee: 0, vpf: 0, eps: 0, employerEpf: 0, edli: 0, adminCharges: 0 },
     esi: { applicable: false, wages: 0, employee: 0, employer: 0, days: paidDays },
     pt: 0, ptState: 'NONE', lwf: { employee: 0, employer: 0 },
@@ -451,7 +480,7 @@ function computeEmployeePay(emp, company, month, input = {}, limits = limitsFor(
   if (salaryNote) warnings.push(salaryNote);
   if (pf.applicable && !/^\d{12}$/.test(emp.uan || '')) warnings.push('UAN missing/invalid — needed for ECR.');
   if (esi.applicable && !/^\d{10}$/.test(emp.esiNumber || '')) warnings.push('ESI IP number missing/invalid.');
-  if (tds > 0 && !/^[A-Z]{5}\d{4}[A-Z]$/.test((emp.pan || '').toUpperCase())) warnings.push('PAN missing — TDS applies at 20% (Sec 206AA).');
+  if (tds > 0 && !/^[A-Z]{5}\d{4}[A-Z]$/.test((emp.pan || '').toUpperCase())) warnings.push(`PAN missing — TDS applies at 20% (Sec ${taxLaw(month).noPan}).`);
 
   return {
     daysInMonth: dim, onRollsDays: onRolls, lopDays, paidDays, ncpDays: lopDays,
@@ -513,5 +542,5 @@ module.exports = {
   PF_CEILING, ESI_CEILING, LIMIT_FIELDS, DEFAULT_LIMITS, limitsFor, fixedTotal, wageTotal, isRecovered, recurringDeductionsOf, revisionsOf, salaryOn, salaryForMonth, FIXED_COMPONENTS, VARIABLE_EARNINGS, PT_STATES,
   daysInMonth, monthStart, monthEnd, ageOn, employedDays, isOnRolls,
   professionalTax, annualIncomeTax, monthlyFixedGross, payFactor,
-  computeEmployeePay, computeConsultantPay, TDS_194J, isConsultant, fyStart, pfChallan, esiSummary, fullAndFinal, parseCustomSlabs
+  computeEmployeePay, computeConsultantPay, TDS_194J, TAX_LAW, taxLaw, NEW_ACT_FROM, isConsultant, fyStart, pfChallan, esiSummary, fullAndFinal, parseCustomSlabs
 };
