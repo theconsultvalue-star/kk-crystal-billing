@@ -387,10 +387,10 @@ PAGES.dashboard = async () => {
 };
 
 // ------------------------------------------------------------------ employees
-function employeeModal(emp) {
+function employeeModal(emp, kind) {
   const c = company();
   const isNew = !emp;
-  emp = emp || { pfApplicable: true, esiApplicable: true, ptApplicable: true, lwfApplicable: true, epsEligible: true, taxRegime: 'new', gender: 'M', salary: {}, leaveOpening: {} };
+  emp = emp || { engagementType: kind === 'consultant' ? 'consultant' : 'employee', pfApplicable: true, esiApplicable: true, ptApplicable: true, lwfApplicable: true, epsEligible: true, taxRegime: 'new', gender: 'M', salary: {}, leaveOpening: {} };
   const opts = (k) => [{ value: '', label: '—' }, ...state.meta.employeeOptions[k].map((x) => ({ value: x, label: x }))];
   const ptOpts = [{ value: '', label: `Company default (${(state.meta.ptStates.find((s) => s.code === c.ptState) || {}).label || 'None'})` }, ...state.meta.ptStates.map((s) => ({ value: s.code, label: s.label }))];
   const personal = form([
@@ -556,14 +556,14 @@ function employeeModal(emp) {
 
   const read = () => ({ ...engagement.read(), ...(typeSel.value === 'consultant' ? (() => { const v = consultant.read(); if (!canSalary()) delete v.monthlyFee; return v; })() : {}), ...personal.read(), ...job.read(), ...statutory.read(), ...bank.read(), ...reimb.read(), ...leaveOpening.read(), nominees, recurringDeductions: recurring.map((d) => ({ label: String(d.label || '').trim(), amount: Number(d.amount) || 0 })).filter((d) => d.label || d.amount), ...(newSalary ? { salarySetup: newSalary.read() } : {}) });
   modal({
-    title: isNew ? 'Add employee' : `${emp.name} (${emp.code})`,
+    title: isNew ? (kind === 'consultant' ? 'Add consultant' : 'Add employee') : `${emp.name} (${emp.code})`,
     body,
     readOnly: !canEdit(),
     left: isNew ? [] : [
       { label: 'Delete', cls: 'btn-danger', onClick: () => confirmBox(`Delete ${emp.name}? Prefer setting an exit date for anyone who has been paid.`, async () => { await capi('DELETE', `/employees/${emp.id}`); toast('Employee deleted.'); render(); }), close: true },
       { label: 'Documents on file…', keepReadOnly: true, onClick: () => { filesModal(emp).catch(fail); return false; }, close: false },
       ...(canEdit() ? [{ label: 'Send documents…', onClick: () => { docsModal(emp).catch(fail); return false; }, close: false }] : [])],
-    actions: [{ label: isNew ? 'Add employee' : 'Save', cls: 'btn-primary', onClick: async () => {
+    actions: [{ label: isNew ? (typeSel.value === 'consultant' ? 'Add consultant' : 'Add employee') : 'Save', cls: 'btn-primary', onClick: async () => {
       const v = read();
       if (newSalary && (v.engagementType === 'consultant' || (v.salarySetup.mode === 'formula' && !Number(v.salarySetup.total)))) delete v.salarySetup;
       const saved = isNew ? await capi('POST', '/employees', v) : await capi('PUT', `/employees/${emp.id}`, v);
@@ -621,7 +621,7 @@ PAGES.employees = async () => {
   const kindSel = h('select', { onchange: (e) => { kind = e.target.value; draw(); } }, h('option', { value: '' }, 'Salaried & consultants'), h('option', { value: 'employee' }, 'Salaried (TDS Sec 392)'), h('option', { value: 'consultant' }, 'Consultants (TDS Sec 393(1))'));
   return h('div', {}, pageHead('Employees', `${state.employees.filter(isActive).length} active`, search, sel, kindSel,
     h('a', { class: 'btn', href: curl('/employees/export.csv') }, 'Download employee master'),
-    canEdit() && h('button', { onclick: importModal }, 'Import CSV'), canEdit() && h('button', { class: 'btn-primary', onclick: () => employeeModal() }, '+ Add employee')),
+    canEdit() && h('button', { onclick: importModal }, 'Import CSV'), canEdit() && h('button', { onclick: () => employeeModal(null, 'consultant') }, '+ Add consultant'), canEdit() && h('button', { class: 'btn-primary', onclick: () => employeeModal() }, '+ Add employee')),
   h('div', { class: 'card' }, listWrap));
 };
 

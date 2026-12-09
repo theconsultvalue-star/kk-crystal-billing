@@ -35,7 +35,8 @@ app.use((req, res, next) => {
 const jsonSmall = express.json({ limit: '5mb' });
 const jsonLarge = express.json({ limit: '100mb' });
 app.use((req, res, next) => (req.path === '/api/restore' || /\/employees\/[^/]+\/files$/.test(req.path) ? jsonLarge : jsonSmall)(req, res, next));
-app.use(express.static(path.join(__dirname, 'public')));
+// Always check for a newer app version, so a fresh deploy shows up without clearing the browser cache.
+app.use(express.static(path.join(__dirname, 'public'), { setHeaders: (res) => res.set('Cache-Control', 'no-cache') }));
 // Text recognition (OCR) runs in the user's browser; serve its files from here.
 const vendor = (pkgPath) => path.dirname(require.resolve(pkgPath));
 app.use('/vendor/tesseract', express.static(path.join(vendor('tesseract.js/package.json'), 'dist'), { maxAge: '7d' }));
