@@ -196,75 +196,134 @@ function drawPayslip(doc, company, run, row) {
   doc.fontSize(7.5).fillColor('#888').text('This is a computer-generated payslip and does not require a signature.', left, y + 10, { width, align: 'center' });
 }
 
-// Consultants: a payment advice for professional fees (TDS u/s 393(1) of the
-// Income-tax Act, 2025; earlier 194J), not a payslip.
-function drawConsultantAdvice(doc, company, run, row) {
+// Consultants: a monthly Fee Statement for professional fees (TDS u/s 393(1) of
+// the Income-tax Act, 2025; earlier 194J), not a payslip.
+const dmySlash = (iso) => { if (!iso) return ''; const [y, m, d] = iso.split('-'); return `${d}/${m}/${y}`; };
+const upper = (v) => String(v || '').toUpperCase();
+
+function drawFeeStatement(doc, company, run, row) {
   const { emp, result: x } = row;
   const L = taxLaw(run.month);
   const c = x.consultancy;
-  companyHeader(doc, company, `Payment Advice — Professional Fees for ${monthLabel(run.month)}`);
-  const left = 40, width = doc.page.width - 80, colW = width / 2, lh = 16;
-  const details = [
-    ['Consultant Code', emp.code], ['Name', emp.name],
-    ['PAN', emp.pan && emp.pan.toUpperCase()], ['GSTIN', emp.gstin],
-    ['Engagement from', fmtDate(emp.doj)], ['Engagement to', emp.exitDate && fmtDate(emp.exitDate)],
-    ['Bank', emp.bankName], ['Bank A/c No.', emp.bankAccount],
-    ['IFSC', emp.bankIfsc && emp.bankIfsc.toUpperCase()], ['Email', emp.email],
-    ['Nature of service', c.type === 'technical' ? `Technical services — Sec ${L.feesTechnical}` : `Professional services — Sec ${L.feesProfessional}`], ['Days on contract', `${x.paidDays} / ${x.daysInMonth}`]
-  ].filter(([, v]) => v);
-  doc.fontSize(8.5);
-  let y = doc.y;
-  details.forEach(([k, v], i) => {
-    if (i % 2 === 0 && i) y += 13;
-    const cx = left + (i % 2) * colW;
-    doc.font('Helvetica').fillColor('#555').text(k, cx, y, { width: 92, height: 11, ellipsis: true });
-    doc.font('Helvetica-Bold').fillColor('#111').text(String(v), cx + 92, y, { width: colW - 96, height: 11, ellipsis: true });
-  });
-  y += 24;
-  const band = (label, amount, { bold, shade, size = 9 } = {}) => {
-    if (shade) doc.rect(left, y, width, lh).fill(shade);
-    doc.fillColor('#111').font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(size);
-    doc.text(label, left + 6, y + 4, { width: width - 130 });
-    doc.text(amount === null ? '' : inr(amount), left + width - 120, y + 4, { width: 114, align: 'right' });
-    y += lh;
-  };
-  const top = y;
-  band('Particulars', null, { bold: true, shade: '#eef1f6' });
-  doc.font('Helvetica-Bold').text('Amount (Rs)', left + width - 120, top + 4, { width: 114, align: 'right' });
-  band('Professional fee', c.fee);
-  if (c.extraFee) band('Additional fee for the month', c.extraFee);
-  if (x.gst) band(`GST @ ${x.gstPercent}%`, x.gst);
-  band('Total fee' + (x.gst ? ' (incl. GST)' : ''), c.fee + c.extraFee + x.gst, { bold: true, shade: '#f6f7f9' });
-  const ded = [
-    [`TDS u/s ${L.fees}${L.feesOld ? ` (old ${L.feesOld})` : ''} @ ${c.rate}%${c.lowerRate ? ` (lower-deduction certificate, Sec ${L.lowerCert})` : ''} on Rs ${inr(c.base)}`, x.tds],
-    ['Loan / advance recovery', x.deductions.loan],
-    ...(x.recurringLines || []).map((d) => [d.label, d.amount]),
-    ['Other deductions', x.deductions.other]
-  ].filter(([, v]) => v);
-  for (const [k, v] of ded) band(`Less: ${k}`, -v);
-  const reimb = x.earnings.reimbursement || 0;
-  band('Net fee payable', c.fee + c.extraFee + x.gst - x.totalDeductions, { bold: true, shade: '#f6f7f9' });
-  if (reimb) {
-    const items = row.claims && row.claims.length ? row.claims : [{ label: 'Expense reimbursement', amount: reimb }];
-    band('Add: Reimbursements (actual expenses)', null, { bold: true });
-    for (const it of items) band(`   ${it.label}`, it.amount, { size: 8.5 });
+  const left = 40, width = doc.page.width - 80, right = left + width, mid = left + width / 2;
+  const B = 'Helvetica-Bold', R = 'Helvetica', ink = '#000';
+  const from = row.billedFrom || `${run.month}-01`, to = row.billedTo || `${run.month}-${String(x.daysInMonth).padStart(2, '0')}`;
+
+  // Company header
+  doc.fillColor(ink).font(B).fontSize(11).text(upper(company.name || 'Company'), left, 40, { width, align: 'center' });
+  doc.fontSize(9);
+  if (company.address) doc.text(upper(company.address).replace(/\s*\n\s*/g, ', '), { width, align: 'center' });
+  const contact = [company.phone && ['Phone : ', company.phone], company.email && ['e-Mail : ', company.email]].filter(Boolean);
+  if (contact.length) {
+    const parts = contact;
+    const wTotal = parts.reduce((t, [k, v], i) => t + doc.font(R).widthOfString(k) + doc.font(B).widthOfString(v) + (i ? doc.font(R).widthOfString('  ') : 0), 0);
+    let cx = left + (width - wTotal) / 2; const cy = doc.y;
+    parts.forEach(([k, v], i) => {
+      if (i) { doc.font(R).text('  ', cx, cy, { lineBreak: false }); cx += doc.widthOfString('  '); }
+      doc.font(R).text(k, cx, cy, { lineBreak: false }); cx += doc.widthOfString(k);
+      doc.font(B).text(v, cx, cy, { lineBreak: false }); cx += doc.widthOfString(v);
+    });
+    doc.text('', left, cy + 11);
   }
-  doc.rect(left, top, width, y - top).strokeColor('#bbb').stroke();
-  y += 8;
-  doc.rect(left, y, width, 22).fill('#dfe7f5');
-  doc.fillColor('#111').font('Helvetica-Bold').fontSize(11).text(reimb ? 'TOTAL PAYABLE (Net fee + Reimbursements)' : 'NET PAYABLE', left + 6, y + 6);
-  doc.text(`Rs ${inr(x.net)}`, left + width - 160, y + 6, { width: 154, align: 'right' });
+  doc.moveDown(0.6).font(B).fontSize(12).text('FEE STATEMENT', left, doc.y, { width, align: 'center' });
+  doc.fontSize(11).text(`(From ${dmySlash(from)} To ${dmySlash(to)})`, left, doc.y + 2, { width, align: 'center' });
+
+  // Details box
+  let y = doc.y + 12;
+  const lh = 11.5, lw = 95;
+  const nature = emp.natureOfService || (c.type === 'technical' ? 'Technical services' : 'Professional / Consultancy');
+  const pairs = [
+    [['Consultant Name', upper(emp.name)], ['Engagement Date', dmySlash(emp.doj)]],
+    [['PAN', upper(emp.pan)], ['Bank Name', upper(emp.bankName)]],
+    [['GSTIN (if any)', emp.gstin ? upper(emp.gstin) : 'N.A.'], ['Bank A/c No.', emp.bankAccount]],
+    [['Nature of Service', upper(nature)], ['IFSC', upper(emp.bankIfsc)]],
+    [['Mobile', emp.phone], ['E-Mail', emp.email]],
+    null,
+    [['Month Days', String(x.daysInMonth)], ['Days Billed', `${x.paidDays} (${dmySlash(from)} TO ${dmySlash(to)})`]],
+    [['Engagement Type', upper(emp.feeEngagement || 'Retainer')], ['Billing Basis', upper(emp.billingBasis || 'Monthly')]]
+  ];
+  const boxTop = y;
+  y += 3;
+  doc.fontSize(9);
+  for (const p of pairs) {
+    if (!p) { y += 1; doc.moveTo(left, y).lineTo(right, y).lineWidth(0.8).strokeColor(ink).stroke(); y += 2; continue; }
+    p.forEach(([k, v], i) => {
+      const cx = i ? mid + 5 : left + 4;
+      doc.font(R).fillColor(ink).text(k, cx, y, { width: lw, lineBreak: false });
+      doc.font(B).text(`: ${v || ''}`, cx + lw, y, { width: width / 2 - lw - 10, height: lh, ellipsis: true, lineBreak: false });
+    });
+    y += lh;
+  }
+  y += 2;
+  doc.rect(left, boxTop, width, y - boxTop).lineWidth(1).strokeColor(ink).stroke();
+
+  // Fees | Deductions
+  y += 16;
+  const amtW = 80;
+  const cols = { l: left + 4, lAmt: mid - amtW - 4, r: mid + 4, rAmt: right - amtW - 4 };
+  const tTop = y;
+  doc.rect(left, y, width, 13).lineWidth(1).stroke();
+  doc.font(B).fontSize(9);
+  doc.text('Fees', cols.l, y + 2.5); doc.text('Amount Rs.', cols.lAmt, y + 2.5, { width: amtW, align: 'right' });
+  doc.text('Deductions', cols.r, y + 2.5); doc.text('Amount Rs.', cols.rAmt, y + 2.5, { width: amtW, align: 'right' });
+  y += 13;
+  const blank = (n) => (n ? inr(n) : '');
+  const feeLabel = (emp.feeEngagement || 'Retainer') === 'Retainer' ? 'PROFESSIONAL / RETAINER FEES' : 'PROFESSIONAL FEES';
+  const fees = [[feeLabel, c.fee], ['ADDITIONAL FEES', c.extraFee], ['REIMBURSEMENT OF EXPENSES', x.earnings.reimbursement || 0]];
+  if (x.gst) fees.push([`GST @ ${x.gstPercent}%`, x.gst]);
+  const tdsLabel = `TDS @${c.rate}% U/S ${L.fees}${L.feesOld ? ` [EARLIER ${L.feesOld}]` : ''}${c.lowerRate ? ` (CERT. U/S ${L.lowerCert})` : ''}`;
+  const deds = [[tdsLabel, x.tds], ['RECOVERY OF ADVANCE', x.deductions.loan]];
+  for (const d of x.recurringLines || []) deds.push([upper(d.label), d.amount]);
+  deds.push(['OTHER DEDUCTIONS', x.deductions.other]);
+  const n = Math.max(fees.length, deds.length);
+  doc.font(R).fontSize(9);
+  for (let i = 0; i < n; i++) {
+    const f = fees[i], d = deds[i];
+    if (f) { doc.text(f[0], cols.l, y + 2, { width: cols.lAmt - cols.l - 4, lineBreak: false, ellipsis: true }); doc.text(blank(f[1]), cols.lAmt, y + 2, { width: amtW, align: 'right' }); }
+    if (d) { doc.text(d[0], cols.r, y + 2, { width: cols.rAmt - cols.r - 4, lineBreak: false, ellipsis: true }); doc.text(blank(d[1]), cols.rAmt, y + 2, { width: amtW, align: 'right' }); }
+    y += 12;
+  }
+  y += 10;
+  const totalFees = fees.reduce((t, f) => t + f[1], 0);
+  doc.moveTo(left, y).lineTo(right, y).stroke();
+  doc.font(B).text('Total Fees', cols.l, y + 2.5); doc.text(inr(totalFees), cols.lAmt, y + 2.5, { width: amtW, align: 'right' });
+  doc.text('Total Deductions', cols.r, y + 2.5); doc.text(inr(x.totalDeductions), cols.rAmt, y + 2.5, { width: amtW, align: 'right' });
+  y += 13;
+  doc.moveTo(left, y).lineTo(right, y).stroke();
+  doc.moveTo(mid, tTop).lineTo(mid, y).stroke();
+  doc.text('Net Amount', cols.l, y + 2.5, { lineBreak: false }); doc.text(`: Rs. ${inr(x.net)}`, cols.l + 70, y + 2.5, { lineBreak: false });
+  doc.text('In Words', cols.l, y + 13.5, { lineBreak: false }); doc.text(`: ${amountInWords(x.net).replace(/^Rupees/, 'Rs.')}`, cols.l + 70, y + 13.5, { lineBreak: false });
   y += 26;
-  doc.font('Helvetica').fontSize(8.5).fillColor('#444').text(amountInWords(x.net), left, y);
-  y += 18;
-  doc.fontSize(8).fillColor('#555').text(`TDS is deducted under Section ${L.fees} of the ${L.act}${L.feesOld ? ` (Section ${L.feesOld} of the 1961 Act)` : ''}, reported in ${L.feesReturn}${L.feesReturnOld ? ` (earlier ${L.feesReturnOld})` : ''}, and certified in ${L.feesCert}; it will appear in your ${L.annualStatement} / AIS against PAN ${emp.pan ? emp.pan.toUpperCase() : '(not given)'}. ${c.fyBaseBefore ? `Fees credited earlier this ${L.year}: Rs ${inr(c.fyBaseBefore)}; TDS: Rs ${inr(c.fyTdsBefore)}.` : ''} This engagement is on a professional (contract for service) basis; PF, ESI and Professional Tax do not apply.`, left, y, { width });
-  doc.fontSize(7.5).fillColor('#888').text('This is a computer-generated payment advice and does not require a signature.', left, doc.y + 14, { width, align: 'center' });
+  doc.rect(left, tTop, width, y - tTop).stroke();
+
+  // Reimbursement details (claims paid with this statement)
+  if ((x.earnings.reimbursement || 0) && row.claims && row.claims.length) {
+    y += 8;
+    doc.font(B).fontSize(8).text('Reimbursement details', left, y); y += 11;
+    doc.font(R);
+    for (const it of row.claims) { doc.text(it.label, left + 6, y, { width: width - 100, lineBreak: false, ellipsis: true }); doc.text(inr(it.amount), right - 90, y, { width: 90, align: 'right' }); y += 10; }
+  }
+
+  // Payment information
+  y += 14;
+  const pTop = y;
+  doc.font(B).fontSize(9).text('Payment Information', left + 4, y + 2.5); y += 13;
+  doc.moveTo(left, y).lineTo(right, y).stroke();
+  doc.font(R);
+  doc.text('PAYMENT DATE', left + 4, y + 2); doc.text(dmySlash((row.payment || {}).date), right - 150, y + 2, { width: 146, align: 'right' }); y += 12;
+  doc.text('UTR / REFERENCE NO.', left + 4, y + 2); doc.text((row.payment || {}).ref || '', right - 200, y + 2, { width: 196, align: 'right' }); y += 13;
+  doc.rect(left, pTop, width, y - pTop).stroke();
+
+  y += 14;
+  doc.font(R).fontSize(7.5).fillColor('#444').text(`TDS is deducted under Section ${L.fees} of the ${L.act}${L.feesOld ? ` (Section ${L.feesOld} of the 1961 Act)` : ''}, reported in ${L.feesReturn}${L.feesReturnOld ? ` (earlier ${L.feesReturnOld})` : ''} and certified in ${L.feesCert}; it will appear in your ${L.annualStatement} / AIS against your PAN.${c.fyBaseBefore ? ` Fees credited earlier this ${L.year}: Rs ${inr(c.fyBaseBefore)}; TDS: Rs ${inr(c.fyTdsBefore)}.` : ''} Engagement on a professional (contract for service) basis; PF, ESI and Professional Tax do not apply.`, left, y, { width });
+  doc.fontSize(7).fillColor('#888').text('This is a computer-generated statement and does not require a signature.', left, doc.y + 10, { width, align: 'center' });
+  doc.fillColor(ink);
 }
 
 async function payslipsPdf(company, run, rows, { password } = {}) {
   // Optional password (e.g. PAN or date of birth) so only the employee can open it.
   const doc = new PDFDocument({ size: 'A4', margin: 40, ...(password ? { userPassword: password, ownerPassword: require('crypto').randomBytes(16).toString('hex'), pdfVersion: '1.7', permissions: { printing: 'highResolution', copying: true } } : {}) });
-  rows.forEach((row, i) => { if (i) doc.addPage(); (row.result.kind === 'consultant' ? drawConsultantAdvice : drawPayslip)(doc, company, run, row); });
+  rows.forEach((row, i) => { if (i) doc.addPage(); (row.result.kind === 'consultant' ? drawFeeStatement : drawPayslip)(doc, company, run, row); });
   if (!rows.length) doc.text('No employees in this run.');
   return collect(doc);
 }

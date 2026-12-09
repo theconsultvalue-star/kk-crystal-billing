@@ -465,9 +465,19 @@ test('consultants (194J) and approved claims paid with salary or fees, even afte
   assert.match(tds, /Section \(Income-tax Act, 2025\)/);
   assert.match(tds, /Kavya Consultant,ABCDE1234F,393\(1\),194J,Form 140/);
   const pdf = await fetch(`${base}${C}/runs/${dec.id}/payslips.pdf?employee=${c.data.id}&download=1`, { headers: { Cookie: staff.cookie() } });
-  assert.match(pdf.headers.get('content-disposition'), /Payment_Advice_K1/);
+  assert.match(pdf.headers.get('content-disposition'), /Fee_Statement_K1/);
   // Finalizing marks both claims paid.
   assert.equal((await staff('POST', `${C}/runs/${dec.id}/finalize`)).status, 200);
+  // Payment date and UTR can be added after finalizing; a client login cannot.
+  const pay = await staff('PUT', `${C}/runs/${dec.id}/payment`, { date: '2027-01-05', refs: { [c.data.id]: 'UTR123', nobody: 'X' } });
+  assert.equal(pay.status, 200);
+  assert.deepEqual(pay.data.payment.refs, { [c.data.id]: 'UTR123' });
+  assert.equal((await staff('PUT', `${C}/runs/${dec.id}/payment`, { date: '5-1-2027' })).status, 400);
+  assert.equal((await cust('PUT', `/api/c/${ids.c1}/runs/x/payment`, { date: '2027-01-05' })).status, 403);
+  const upd = await staff('PUT', `${C}/employees/${c.data.id}`, { feeEngagement: 'Bogus', billingBasis: 'Monthly', natureOfService: 'Legal advisory' });
+  assert.equal(upd.status, 200);
+  assert.equal(upd.data.feeEngagement, 'Retainer');
+  assert.equal(upd.data.natureOfService, 'Legal advisory');
   const paid = (await staff('GET', `${C}/claims?status=paid`)).data.map((p) => p.id);
   assert.ok(paid.includes(claim.id) && paid.includes(old.id));
   // A client login cannot set a fee.

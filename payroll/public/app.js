@@ -427,14 +427,17 @@ function employeeModal(emp, kind) {
   ], { engagementType: emp.engagementType || 'employee' });
   const consultant = form([
     { key: 'monthlyFee', label: 'Monthly professional fee (₹)', type: 'number', min: 0, help: canSalary() ? 'Before GST. Changes are kept in a history.' : 'Only logins with salary rights can change the fee.' },
-    { key: 'tds194jType', label: 'Nature of service (TDS rate)', type: 'select', options: [
+    { key: 'tds194jType', label: 'TDS category (rate)', type: 'select', options: [
       { value: 'professional', label: 'Professional services — Sec 393(1) (old 194J(b)), 10%' },
       { value: 'technical', label: 'Technical services / call centre — Sec 393(1) (old 194J(a)), 2%' }] },
     { key: 'lowerTdsRate', label: 'Lower TDS rate % (Sec 395(1) certificate)', type: 'number', min: 0, blankAs: '', help: 'Leave blank unless the consultant has given a lower / nil deduction certificate (Form 128; earlier Sec 197 / Form 13).' },
     { key: 'gstPercent', label: 'GST charged by the consultant', type: 'select', options: [{ value: '0', label: 'Not registered / no GST' }, { value: '18', label: '18%' }, { value: '12', label: '12%' }, { value: '5', label: '5%' }] },
     { key: 'gstin', label: "Consultant's GSTIN" },
+    { key: 'natureOfService', label: 'Nature of service (shown on the fee statement)', placeholder: 'Professional / Consultancy' },
+    { key: 'feeEngagement', label: 'Engagement type', type: 'select', options: ['Retainer', 'Project', 'Assignment', 'Hourly'].map((v) => ({ value: v, label: v })) },
+    { key: 'billingBasis', label: 'Billing basis', type: 'select', options: ['Monthly', 'Quarterly', 'Milestone', 'Hourly'].map((v) => ({ value: v, label: v })) },
     { key: 'feeProrate', label: 'Reduce the fee for part months / days absent', type: 'checkbox', help: 'Untick to pay the full monthly fee for any month the contract is running.' }
-  ], { ...emp, monthlyFee: emp.monthlyFee || '', tds194jType: emp.tds194jType || 'professional', lowerTdsRate: emp.lowerTdsRate ?? '', gstPercent: String(emp.gstPercent || 0), feeProrate: emp.feeProrate !== false });
+  ], { ...emp, monthlyFee: emp.monthlyFee || '', tds194jType: emp.tds194jType || 'professional', lowerTdsRate: emp.lowerTdsRate ?? '', gstPercent: String(emp.gstPercent || 0), feeProrate: emp.feeProrate !== false, natureOfService: emp.natureOfService || '', feeEngagement: emp.feeEngagement || 'Retainer', billingBasis: emp.billingBasis || 'Monthly' });
   if (!canSalary()) consultant.inputs.find((x) => x.s.key === 'monthlyFee').input.disabled = true;
   const job = form([
     { key: 'designation', label: 'Designation' },
@@ -539,7 +542,7 @@ function employeeModal(emp, kind) {
   const salaryFs = h('fieldset', {}, h('legend', {}, 'Salary structure'), salaryNode);
   const statutoryFs = h('fieldset', {}, h('legend', {}, 'Statutory (PF / ESI / PT / Tax)'), statutory.node);
   const consultantFs = h('fieldset', {}, h('legend', {}, 'Consultancy fee & TDS u/s 393(1) (old 194J)'), consultant.node,
-    h('p', { class: 'help' }, 'TDS is deducted at the rate above (20% if PAN is missing — Sec 397(2), old 206AA) once the tax year\'s fees cross ₹50,000, with catch-up for earlier months. Approved reimbursements are paid with the fee. The monthly document is a Payment Advice instead of a payslip.'));
+    h('p', { class: 'help' }, 'TDS is deducted at the rate above (20% if PAN is missing — Sec 397(2), old 206AA) once the tax year\'s fees cross ₹50,000, with catch-up for earlier months. Approved reimbursements are paid with the fee. The monthly document is a Fee Statement instead of a payslip.'));
   const typeSel = engagement.inputs[0].input;
   const showType = () => { const c = typeSel.value === 'consultant'; salaryFs.hidden = c; statutoryFs.hidden = c; consultantFs.hidden = !c; };
   typeSel.addEventListener('change', showType); showType();
@@ -674,10 +677,10 @@ function consultantDetail(run, row) {
           (x.recurringLines || []).map((d) => line(d.label, d.amount)),
           x.deductions.other ? line('Other', x.deductions.other) : null,
           h('div', { class: 'total' }, reimb ? 'Total payable (incl. reimbursements)' : 'Net payable'), h('div', { class: 'total' }, inr(x.net)))))),
-    left: canEdit() ? [{ label: '✉ Email this advice', keepReadOnly: true, onClick: () => { payslipEmailModal(run, [row.employeeId]).catch(fail); return false; }, close: false }] : [],
+    left: canEdit() ? [{ label: '✉ Email this statement', keepReadOnly: true, onClick: () => { payslipEmailModal(run, [row.employeeId]).catch(fail); return false; }, close: false }] : [],
     actions: [
       { label: '⬇ Download', keepReadOnly: true, onClick: () => { downloadPayslip(run, [row.employeeId]); return false; }, close: false },
-      { label: 'Open payment advice', cls: 'btn-primary', keepReadOnly: true, onClick: () => { window.open(curl(`/runs/${run.id}/payslips.pdf?employee=${row.employeeId}`), '_blank'); } }]
+      { label: 'Open fee statement', cls: 'btn-primary', keepReadOnly: true, onClick: () => { window.open(curl(`/runs/${run.id}/payslips.pdf?employee=${row.employeeId}`), '_blank'); } }]
   });
 }
 
@@ -784,9 +787,28 @@ async function runPage(runId) {
       h('a', { class: 'btn btn-sm', target: '_blank', href: curl(`/runs/${run.id}/payslips.pdf`) }, '📄 All payslips (one PDF)'),
       h('button', { class: 'btn-sm', title: 'One PDF file per employee, in a ZIP', onclick: () => downloadPayslip(run, null, true) }, '⬇ Separate payslips (ZIP)'),
       canEdit() ? h('button', { class: 'btn-sm', onclick: () => payslipEmailModal(run).catch(fail) }, '✉ Email payslips to employees') : null,
+      canEdit() ? h('button', { class: 'btn-sm', title: 'Payment date and bank UTR / reference, printed on consultant fee statements', onclick: () => paymentModal(run) }, `🏦 Payment date & UTR${run.payment && run.payment.date ? ` (${dmy(run.payment.date)})` : ''}`) : null,
       dl('register.csv', 'Salary register'), T.consultants ? dl('consultants.csv', `Consultancy register (${lawFor(run.month).fees})`) : null, dl('bank.csv', 'Bank transfer sheet'), dl('ecr.txt', 'PF ECR file'), dl('esic.csv', 'ESIC upload'), dl('pt.csv', 'PT report'), dl('tds.csv', T.consultants ? `TDS report (${lawFor(run.month).salary} & ${lawFor(run.month).fees})` : 'TDS report')),
     grid,
     h('p', { class: 'help' }, 'Click an employee for the full breakdown and their payslip; ⬇ downloads one payslip and ✉ emails it to that employee. LOP and Loan EMI fill automatically from approved unpaid leave and active loans; TDS shows the new/old-regime estimate as a placeholder — type a figure to override.')));
+}
+
+// Payment date and bank UTR / reference per person (can be filled after finalizing).
+function paymentModal(run) {
+  const p = run.payment || {};
+  const date = h('input', { type: 'date', value: p.date || '' });
+  const all = h('input', { placeholder: 'Same reference for everyone (optional)' });
+  const refs = run.rows.map((r) => ({ id: r.employeeId, input: h('input', { value: (p.refs || {})[r.employeeId] || '', placeholder: 'UTR / reference no.' }), r }));
+  const body = h('div', {},
+    h('p', { class: 'help' }, 'Printed in the "Payment Information" box of each consultant fee statement. You can fill this in after the payroll is finalized, once the bank transfer is done.'),
+    h('div', { class: 'grid two' }, h('label', {}, 'Payment date', date), h('label', {}, 'Bulk reference', all,
+      h('button', { class: 'btn-sm', type: 'button', style: 'margin-top:6px', onclick: () => refs.forEach((x) => { if (!x.input.value) x.input.value = all.value; }) }, 'Fill empty rows'))),
+    h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Code'), h('th', {}, 'Name'), h('th', { class: 'num' }, 'Net'), h('th', {}, 'UTR / reference'))),
+      h('tbody', {}, refs.map((x) => h('tr', {}, h('td', {}, x.r.emp.code), h('td', {}, x.r.emp.name), h('td', { class: 'num' }, inr(x.r.result.net)), h('td', {}, x.input)))))));
+  modal({ title: `Payment details — ${monthLabel(run.month)}`, body, actions: [{ label: 'Save', cls: 'btn-primary', onClick: async () => {
+    await capi('PUT', `/runs/${run.id}/payment`, { date: date.value, refs: Object.fromEntries(refs.map((x) => [x.id, x.input.value])) });
+    toast('Payment details saved.'); render();
+  } }] });
 }
 
 // ------------------------------------------------------------------ compliance
