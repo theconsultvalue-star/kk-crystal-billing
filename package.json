@@ -5,7 +5,9 @@
   "description": "Local invoice generator - fill a form, get a numbered PDF invoice, keeps a ledger.",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "payroll": "npm --prefix payroll start",
+    "test:payroll": "npm --prefix payroll test"
   },
   "dependencies": {
     "express": "^4.19.2",

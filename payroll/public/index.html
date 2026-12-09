@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Payroll &amp; HR</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<div class="shell" id="shell" hidden>
+  <aside class="sidebar">
+    <div class="brand">Payroll <span>&amp; HR</span></div>
+    <label class="side-label" for="company-select">Company</label>
+    <select id="company-select"></select>
+    <nav id="nav">
+      <div class="nav-group">Overview</div>
+      <a data-page="my" data-roles="employee">My Reimbursements</a>
+      <a data-page="mypayslips" data-roles="employee">My Payslips</a>
+      <a data-page="dashboard">Dashboard</a>
+      <a data-page="employees">Employees</a>
+      <div class="nav-group">Payroll</div>
+      <a data-page="payroll">Payroll Runs</a>
+      <a data-page="compliance">PF / ESI / PT / TDS</a>
+      <a data-page="claims" data-roles="master staff client">Reimbursements</a>
+      <a data-page="loans">Loans &amp; Advances</a>
+      <div class="nav-group">HR Desk</div>
+      <a data-page="leave">Leave</a>
+      <a data-page="helpdesk">Helpdesk Tickets</a>
+      <a data-page="notices">Notices &amp; Holidays</a>
+      <a data-page="letters">Letters &amp; F&amp;F</a>
+      <div class="nav-group">Setup</div>
+      <a data-page="company" data-roles="master staff">Company Settings</a>
+      <a data-page="limits" data-roles="master staff client">Statutory Limits</a>
+      <a data-page="companies">All Companies</a>
+      <a data-page="users" data-roles="master">Users &amp; Logins</a>
+      <a data-page="audit" data-roles="master">Audit Log &amp; Backup</a>
+    </nav>
+    <div class="userbox" id="userbox"></div>
+  </aside>
+  <main id="main"></main>
+</div>
+<div id="login-root"></div>
+<div id="modal-root"></div>
+<div id="toast"></div>
+<script src="salary.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
