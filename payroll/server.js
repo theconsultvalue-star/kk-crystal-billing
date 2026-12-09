@@ -35,7 +35,8 @@ app.use((req, res, next) => {
 const jsonSmall = express.json({ limit: '5mb' });
 const jsonLarge = express.json({ limit: '100mb' });
 app.use((req, res, next) => (req.path === '/api/restore' || /\/employees\/[^/]+\/files$/.test(req.path) ? jsonLarge : jsonSmall)(req, res, next));
-app.use(express.static(path.join(__dirname, 'public')));
+// Always check for a newer app version, so a fresh deploy shows up without clearing the browser cache.
+app.use(express.static(path.join(__dirname, 'public'), { setHeaders: (res) => res.set('Cache-Control', 'no-cache') }));
 // Text recognition (OCR) runs in the user's browser; serve its files from here.
 const vendor = (pkgPath) => path.dirname(require.resolve(pkgPath));
 app.use('/vendor/tesseract', express.static(path.join(vendor('tesseract.js/package.json'), 'dist'), { maxAge: '7d' }));
@@ -441,6 +442,8 @@ app.use('/api/c/:cid', wrap(async (req, res, next) => {
 }), scoped);
 
 // ---------------------------------------------------------------- employees
+const FEE_ENGAGEMENTS = ['Retainer', 'Project', 'Assignment', 'Hourly'];
+const BILLING_BASES = ['Monthly', 'Quarterly', 'Milestone', 'Hourly'];
 const EMP_BOOL = ['feeProrate', 'reimbursementAllowed', 'pfApplicable', 'esiApplicable', 'ptApplicable', 'lwfApplicable', 'epsEligible', 'pfOnActual', 'esiContinueCover', 'disabled'];
 
 const EMP_OPTIONS = {
@@ -513,6 +516,10 @@ function cleanEmployee(body) {
   // on professional fees (TDS u/s 393(1); earlier 194J).
   if ('engagementType' in e) e.engagementType = e.engagementType === 'consultant' ? 'consultant' : 'employee';
   if ('tds194jType' in e) e.tds194jType = engine.TDS_194J[e.tds194jType] ? e.tds194jType : 'professional';
+  // Fee statement details for consultants.
+  if ('feeEngagement' in e) e.feeEngagement = FEE_ENGAGEMENTS.includes(e.feeEngagement) ? e.feeEngagement : 'Retainer';
+  if ('billingBasis' in e) e.billingBasis = BILLING_BASES.includes(e.billingBasis) ? e.billingBasis : 'Monthly';
+  if ('natureOfService' in e) e.natureOfService = String(e.natureOfService || '').trim().slice(0, 60);
   if ('gstPercent' in e) { e.gstPercent = Number(e.gstPercent) || 0; if (![0, 5, 12, 18, 28].includes(e.gstPercent)) throw bad('GST rate must be 0, 5, 12, 18 or 28%.'); }
   if ('gstin' in e) { e.gstin = String(e.gstin || '').trim().toUpperCase(); if (e.gstin && !/^\d{2}[A-Z]{5}\d{4}[A-Z][A-Z\d]Z[A-Z\d]$/.test(e.gstin)) throw bad('GSTIN looks wrong (15 characters, e.g. 29ABCDE1234F1Z5).'); }
   // Lower-deduction certificate (Sec 395(1), Form 128; earlier Sec 197 / Form 13): blank = normal rate.
@@ -1448,6 +1455,23 @@ scoped.post('/runs/:rid/finalize', wrap(async (req, res) => {
   res.json(await store.update('runs', run.id, { ...run, status: 'finalized', finalizedAt: store.now() }));
 }));
 
+// Payment date and bank UTR / reference per person, for the payslip / fee statement.
+// Can be filled in after the payroll is finalized (the transfer happens later).
+scoped.put('/runs/:rid/payment', wrap(async (req, res) => {
+  const run = await loadRun(req);
+  const b = req.body || {};
+  const date = String(b.date || '').trim();
+  if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw bad('Payment date looks wrong.');
+  const ids = new Set(run.rows.map((r) => r.employeeId));
+  const refs = {};
+  for (const [id, v] of Object.entries(b.refs || {})) {
+    const ref = String(v || '').trim().slice(0, 40);
+    if (ids.has(id) && ref) refs[id] = ref;
+  }
+  const payment = { date, refs, by: req.user.name, at: store.now() };
+  res.json(await store.update('runs', run.id, { ...run, payment }));
+}));
+
 scoped.post('/runs/:rid/reopen', wrap(async (req, res) => {
   const run = await loadRun(req);
   if (run.status !== 'finalized') throw bad('Only a finalized payroll can be reopened.');
@@ -1498,7 +1522,7 @@ const pickRows = (run, q) => {
   const ids = new Set(String(q.employee).split(','));
   return run.rows.filter((r) => ids.has(r.employeeId));
 };
-const payslipName = (emp, month) => `${engine.isConsultant(emp) ? 'Payment_Advice' : 'Payslip'}_${emp.code}_${String(emp.name || '').replace(/[^A-Za-z0-9]+/g, '_')}_${month}.pdf`;
+const payslipName = (emp, month) => `${engine.isConsultant(emp) ? 'Fee_Statement' : 'Payslip'}_${emp.code}_${String(emp.name || '').replace(/[^A-Za-z0-9]+/g, '_')}_${month}.pdf`;
 
 scoped.get('/runs/:rid/payslips.pdf', wrap(async (req, res) => {
   const run = await runForExport(req);
@@ -1565,7 +1589,9 @@ async function payslipRows(company, run, picked) {
     }
     const x = r.result;
     const attendance = { daysInMonth: x.daysInMonth, onRolls: x.onRollsDays, weeklyOffs, holidays: hols, workingDays: Math.max(0, x.onRollsDays - weeklyOffs - hols), lop: x.lopDays, paidDays: x.paidDays };
-    return { ...r, emp, attendance };
+    const pay = run.payment || {};
+    const payment = { date: pay.date || '', ref: (pay.refs || {})[r.employeeId] || '' };
+    return { ...r, emp, attendance, billedFrom: start, billedTo: end, payment };
   });
 }
 
@@ -1663,11 +1689,11 @@ scoped.post('/runs/:rid/payslip-email', wrap(async (req, res) => {
         const [withClaims] = await payslipRows(company, run, [row]);
         const pw = PAYSLIP_PASSWORDS[password].of ? PAYSLIP_PASSWORDS[password].of(emp) : null;
         const buffer = await pdf.payslipsPdf(company, run, [withClaims], { password: pw });
-        const text = `${message ? `${message.replace(/\{name\}/g, emp.name)}\n\n` : `Dear ${emp.name},\n\nPlease find attached your ${engine.isConsultant(emp) ? 'payment advice (professional fees)' : 'payslip'} for ${month}.\n\n`}` +
+        const text = `${message ? `${message.replace(/\{name\}/g, emp.name)}\n\n` : `Dear ${emp.name},\n\nPlease find attached your ${engine.isConsultant(emp) ? 'fee statement (professional fees)' : 'payslip'} for ${month}.\n\n`}` +
           (pw ? `The PDF is protected: open it with ${password === 'pan' ? 'your PAN in capital letters' : 'your date of birth as DDMMYYYY'}.\n\n` : '') +
           `Regards,\n${company.signatory || 'HR'}\n${company.name}`;
         await docs.sendEmail({ to: t.email, toName: emp.name, replyTo: company.email || undefined, subject, text,
-          attachments: [{ name: `${engine.isConsultant(emp) ? 'Payment_Advice' : 'Payslip'}_${emp.code}_${run.month}.pdf`, buffer }] });
+          attachments: [{ name: `${engine.isConsultant(emp) ? 'Fee_Statement' : 'Payslip'}_${emp.code}_${run.month}.pdf`, buffer }] });
         result = { ok: true, at: store.now(), to: t.email, by: state.by };
         state.sent++;
       } catch (err) {
