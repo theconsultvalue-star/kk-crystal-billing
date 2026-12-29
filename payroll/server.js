@@ -1995,7 +1995,11 @@ async function start(port = PORT) {
   if ((process.env.RENDER || process.env.NODE_ENV === 'production') && !db.isEnabled()) {
     throw new Error('DATABASE_URL is not set. Add your Supabase connection string, otherwise all data would be lost on restart.');
   }
-  if (db.isEnabled()) await db.ensureSchema();
+  if (db.isEnabled()) {
+    try { await db.ensureSchema(); } catch (err) {
+      throw new Error(`Cannot reach the database (${err.message}). If you use Supabase's free plan, the project may be paused after a week without use: open supabase.com, select the project and click "Restore project", then redeploy.`);
+    }
+  }
   await auth.bootstrapMaster();
   await auth.getSecret();
   return new Promise((resolve) => {

@@ -14,7 +14,9 @@ function getPool() {
     pool = new Pool({
       connectionString: process.env.DATABASE_URL,
       ssl: process.env.DATABASE_SSL === 'off' ? false : { rejectUnauthorized: false },
-      max: 5
+      max: 5,
+      // Fail fast instead of hanging (e.g. a paused Supabase project).
+      connectionTimeoutMillis: 20000
     });
   }
   return pool;
